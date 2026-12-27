@@ -19,4 +19,287 @@ t("空数据隐藏结论",()=>{assert.strictEqual(c.emptyConclusion([],"结论")
 t("快照只记录当天且缺日为空",()=>{const s=c.defaultState(),d=Date.parse("2026-12-27T12:00:00Z");assert(c.ensureTodaySnapshot(s,"demo",d));const n=s.sources.demo.snapshots.length;assert(!c.ensureTodaySnapshot(s,"demo",d));assert.strictEqual(s.sources.demo.snapshots.length,n);assert.strictEqual(c.aggregateSnapshots(s.sources.demo.snapshots,7,d).filter(x=>x.sales!==null).length,1)});
 t("报告字段转义",()=>{const r=c.buildHtmlReport({source:"已导入",markets:[m],products:[{id:"x",name:"<img src=x>",marketId:"t",price:100,purchasePrice:50,weightKg:0}],competitors:[]});assert(!r.includes("<img src=x"));assert(r.includes("&lt;img"))});
 t("数组旧状态也能迁移",()=>{const s=c.migrateState([{id:"array-old",name:"数组旧商品",price:8}]);assert.strictEqual(s.sources.demo.products[0].id,"array-old")});
+
+// 只用生产入口做状态恢复，在存储替身中观察写入顺序和失败路径。
+const key="commerceos-demo-state-v3",when=Date.parse("2026-12-27T12:00:00Z");
+function storageFor(current,failAt){
+  const data=new Map([[key,JSON.stringify(current)]]),writes=[];
+  return {writes,getItem:k=>data.get(k)??null,setItem(k,v){
+    writes.push(k);
+    if(writes.length===failAt)throw new Error("存储空间不足");
+    data.set(k,v)
+  }}
+}
+const comp={market:"us",store:"店",productId:"I1",title:"竞品",price:12,sales:3,rating:4.5,ratingCount:2,weightKg:.5,source:"手工",captureTime:"2026-12-27",notes:""};
+t("恢复拒绝损坏 JSON、空对象、旧版与无版本文件，原状态零写入",()=>{
+  const current=c.defaultState(),before=JSON.stringify(current),store=storageFor(current);
+  for(const raw of ["{bad","{}","null","[]",'{"products":[]}',JSON.stringify({...current,schemaVersion:2})]){
+    const r=c.restoreState(raw,current,store,when);
+    assert(!r.ok&&r.message);
+  }
+  assert.strictEqual(store.writes.length,0);
+  assert.strictEqual(JSON.stringify(current),before);
+  assert.strictEqual(store.getItem(key),before);
+});
+t("恢复拒绝缺分区、坏数组、非法市场和无效权重",()=>{
+  const current=c.defaultState(),store=storageFor(current);
+  for(const edit of [
+    s=>delete s.sources.imported,s=>s.sources.demo.products={},s=>s.activeSource="other",
+    s=>s.markets[0].commissionRate=1,s=>s.markets[0].exchangeRate="1",
+    s=>s.markets=[],s=>s.settings.weights={demand:150,competition:-50,logistics:0},
+    s=>s.sources.demo.products[0].price="100",s=>s.sources.demo.products[0].source="imported",
+    s=>s.sources.imported.competitors.push(null),s=>s.sources.demo.snapshots.push({date:"2026-12-27"})
+  ]){
+    const s=c.defaultState();edit(s);
+    assert.strictEqual(c.restoreState(JSON.stringify(s),current,store,when).ok,false,String(edit))
+  }
+  assert.strictEqual(store.writes.length,0)
+});
+t("恢复按层级拒绝白名单外的字段",()=>{
+  const current=c.defaultState(),store=storageFor(current);
+  for(const select of [s=>s,s=>s.settings,s=>s.settings.weights,s=>s.markets[0],s=>s.sources,s=>s.sources.demo,
+      s=>s.sources.demo.products[0],s=>s.sources.imported.competitors[0],s=>s.sources.demo.snapshots[0]]){
+    const s=c.defaultState();
+    c.ensureTodaySnapshot(s,"demo",when);
+    c.importCompetitors(s,JSON.stringify([comp]),"json");
+    select(s).unexpected="x";
+    assert(!c.restoreState(JSON.stringify(s),current,store,when).ok,String(select))
+  }
+  assert.strictEqual(store.writes.length,0)
+});
+t("完整 v3 文件先备份再写新状态，保留来源和参数",()=>{
+  const current=c.defaultState(),before=JSON.stringify(current),store=storageFor(current),next=c.defaultState();
+  c.ensureTodaySnapshot(next,"demo",when);
+  c.importCompetitors(next,JSON.stringify([comp]),"json");
+  next.settings.weights={demand:10,competition:0,logistics:90};
+  const r=c.restoreState(JSON.stringify(next),current,store,when);
+  assert(r.ok,r.message);
+  assert.deepStrictEqual(store.writes,[key+"-before-restore",key]);
+  assert.strictEqual(store.getItem(store.writes[0]),before);
+  assert.strictEqual(store.getItem(key),JSON.stringify(r.state));
+  assert.strictEqual(r.state.activeSource,"imported");
+  assert.strictEqual(r.state.sources.imported.competitors[0].title,"竞品");
+  assert.strictEqual(r.state.settings.weights.logistics,90);
+  assert.strictEqual(JSON.stringify(current),before)
+});
+t("备份失败或新状态写入失败均不替换当前状态",()=>{
+  const current=c.defaultState(),before=JSON.stringify(current),next=c.defaultState();
+  next.sources.demo.products.length=0;
+  for(const failAt of [1,2]){
+    const store=storageFor(current,failAt);
+    const r=c.restoreState(JSON.stringify(next),current,store,when);
+    assert(!r.ok&&r.message&&!r.state);
+    assert.strictEqual(store.writes.length,failAt);
+    assert.strictEqual(store.getItem(key),before);
+    assert.strictEqual(JSON.stringify(current),before)
+  }
+});
+t("禁用 localStorage 属性或读操作时启动并使用内存存储",()=>{
+  for(const host of [{get localStorage(){throw new Error("禁止访问")}},
+      {localStorage:{getItem(){throw new Error("禁止读取")}}}]){
+    const session=c.openSession(host,when);
+    assert(session.memory&&session.state.sources.demo.products.length);
+    const r=c.restoreState(JSON.stringify(c.defaultState()),session.state,session.storage,when);
+    assert(r.ok,r.message);
+    assert.strictEqual(session.storage.getItem(key),JSON.stringify(r.state))
+  }
+});
+t("v2.1 渠道、上下架、待优化、标签和需求来源迁移后可再次恢复",()=>{
+  const legacy={schemaVersion:2,products:["on","off","warn"].map((status,i)=>({
+    id:"old"+i,name:"旧商品",channel:"淘宝 / 1688",status,tag:"标签",icon:"☆",price:12,
+    sales:5,fromNeed:"耐用",sourceNeedId:"need-1"
+  }))};
+  const old=c.loadStateFromStorage({getItem:k=>k==="commerceos-demo-state-v1"?JSON.stringify(legacy):null},key,when);
+  const result=c.restoreState(JSON.stringify(old),c.defaultState(),storageFor(c.defaultState()),when);
+  assert(result.ok,result.message);
+  const ps=c.migrateState(result.state).sources.demo.products;
+  assert.strictEqual(ps.map(p=>p.status).join(","),"active,inactive,warn");
+  assert(ps.every(p=>p.channel==="淘宝 / 1688"&&p.tag==="标签"&&p.icon==="☆"&&p.sourceNeedId==="need-1"&&p.fromNeed==="耐用"&&p.sales30===5))
+});
+t("竞品 JSON 逐行跳过非对象与非法字段，保留后续有效行",()=>{
+  const bad=[null,3,false,"x",[],{...comp,price:{}},{...comp,title:[]}];
+  const result=c.parseCompetitorImport(JSON.stringify([...bad,comp]),"json");
+  assert.strictEqual(result.errors.length,bad.length);
+  assert(result.errors[0].includes("第 1 行"));
+  assert.strictEqual(result.rows.length,1);
+  assert.strictEqual(result.rows[0].productId,"I1")
+});
+t("从演示区导入竞品只写已导入区并切换，重复导入仍去重",()=>{
+  const s=c.defaultState();
+  s.sources.demo.competitors.push({...comp,title:"原演示"});
+  const before=JSON.stringify(s.sources.demo);
+  c.importCompetitors(s,JSON.stringify([null,comp]),"json");
+  assert.strictEqual(s.activeSource,"imported");
+  assert.strictEqual(s.sources.imported.competitors[0].title,"竞品");
+  c.importCompetitors(s,c.toCsv([Object.keys(comp),Object.values({...comp,title:"更新"})]),"csv");
+  assert.strictEqual(s.sources.imported.competitors.length,1);
+  assert.strictEqual(s.sources.imported.competitors[0].title,"更新");
+  assert.strictEqual(JSON.stringify(s.sources.demo),before)
+});
+t("全部竞品无效时不切换也不写入",()=>{
+  const s=c.defaultState(),before=JSON.stringify(s);
+  assert.strictEqual(c.importCompetitors(s,"[null]","json").errors.length,1);
+  assert.strictEqual(JSON.stringify(s),before)
+});
+
+const dims={demand:100,competition:0,logistics:0},shippingMarket={...m,baseShipping:5,perKgFee:5};
+const scored={id:"T",name:"测试",marketId:"t",price:100,purchasePrice:50,weightKg:2,demandScore:10,competitorCount:2};
+const custom={demand:0,competition:0,logistics:100};
+t("权重拒绝 150/-50/0、越界及不精确合计",()=>{
+  for(const values of [[150,-50,0],[100.1,0,-.1],[40,30,30.00001]]){
+    const [demand,competition,logistics]=values;
+    const r=c.computeWeightedScore(dims,{demand,competition,logistics});
+    assert(!r.ok&&r.errorCode==="invalid_weights"&&r.score===undefined&&r.grade===undefined)
+  }
+});
+t("权重拒绝空白、空值、布尔值和非有限数",()=>{
+  for(const logistics of [""," ",null,undefined,[],false,"NaN",Infinity,NaN]){
+    const w={demand:100,competition:0,logistics};
+    assert.strictEqual(c.parseWeights(w),null);
+    assert.strictEqual(c.computeWeightedScore(dims,w).errorCode,"invalid_weights")
+  }
+});
+t("权重允许有效的 0、100 和小数，按表单原值校验",()=>{
+  const w=c.parseWeights({demand:"100",competition:"0",logistics:"0"});
+  assert.strictEqual(c.computeWeightedScore(dims,w).score,100);
+  assert.strictEqual(c.computeWeightedScore(dims,{demand:12.5,competition:87.5,logistics:0}).score,12.5)
+});
+t("采购价变动只影响成本与利润，不改变物流规则分和加权物流分",()=>{
+  const values=[0,50,100].map(purchasePrice=>c.evaluateProduct({...scored,purchasePrice},shippingMarket,custom));
+  assert.strictEqual(values[1].profit.K,75);
+  assert(values[0].profit.netProfit>values[2].profit.netProfit);
+  for(const result of values){
+    const shipping=result.rule.items.find(i=>i.label==="物流成本占比");
+    assert.strictEqual(shipping.score,10);
+    assert(shipping.evidence.includes("15.0%"));
+    assert.strictEqual(result.dims.logistics,85);
+    assert.strictEqual(result.weighted.score,85)
+  }
+});
+t("物流占比独立于缺失采购价，缺重量时仍待补",()=>{
+  const missingBuy=c.evaluateProduct({...scored,purchasePrice:null},shippingMarket,custom);
+  assert(!missingBuy.profit.ok);
+  assert.strictEqual(missingBuy.dims.logistics,85);
+  const missingWeight=c.evaluateProduct({...scored,weightKg:null},shippingMarket,custom);
+  assert.strictEqual(missingWeight.dims.logistics,null);
+  assert(!missingWeight.weighted.ok)
+});
+t("CSV 与页面使用相同自定义权重、物流占比和参数快照",()=>{
+  const view=c.evaluateProduct(scored,shippingMarket,custom);
+  const q=c.buildReportRows([scored],[],[shippingMarket],"演示数据",custom);
+  const get=name=>q.rows[1][q.headers.indexOf(name)];
+  assert.strictEqual(get("加权分"),view.weighted.score);
+  assert.strictEqual(get("加权等级"),"S");
+  assert.strictEqual(get("规则分"),view.rule.score);
+  assert(get("评分明细").includes("物流成本占售价 15.0%"));
+  const snapshot=JSON.parse(get("参数快照"));
+  assert.deepStrictEqual(snapshot.weights,custom);
+  assert.strictEqual(snapshot.baseShipping,5);
+  assert(c.toCsv(q.rows).includes('""logistics"":100'))
+});
+t("HTML 报告显示自定义分数、等级及权重快照",()=>{
+  const html=c.buildHtmlReport({products:[scored],markets:[shippingMarket],source:"已导入",weights:custom});
+  assert(html.includes("<td>85</td><td>S</td>"));
+  assert(html.includes("物流 100%"));
+  assert(html.includes("&quot;logistics&quot;:100"))
+});
+t("佣金 60% 保留净利、保本价和两个可达目标价",()=>{
+  const market={...m,commissionRate:.6},r=c.calculateProfit({...scored,market});
+  assert(r.ok);
+  assert.strictEqual(r.netProfit,-20);
+  assert.strictEqual(r.breakEvenPrice,150);
+  assert.strictEqual(r.targets[20],300);
+  assert.strictEqual(r.targets[30],600);
+  assert.strictEqual(r.targets[40],null);
+  const q=c.buildReportRows([scored],[],[market],"演示数据",custom);
+  assert.strictEqual(q.rows[1][q.headers.indexOf("目标价40%")],"—");
+  assert(c.buildHtmlReport({products:[scored],markets:[market]}).includes("<td>600</td><td>—</td>"))
+});
+t("佣金 70%、80% 及接近 100% 的目标边界独立判定",()=>{
+  for(const fee of [.7,.8,.999]){
+    const r=c.calculateProfit({...scored,market:{...m,commissionRate:fee}});
+    assert(r.ok&&Number.isFinite(r.breakEvenPrice)&&Number.isFinite(r.netProfit));
+    assert.strictEqual(r.targets[20],fee===.7?600:null);
+    assert.strictEqual(r.targets[30],null);
+    assert.strictEqual(r.targets[40],null)
+  }
+});
+t("零佣金合法，负运费和无效佣金仍整体拒绝",()=>{
+  assert(c.calculateProfit({...scored,market:{...m,commissionRate:0}}).ok);
+  for(const patch of [{commissionRate:null},{commissionRate:-.1},{commissionRate:1.1},{baseShipping:-1},{perKgFee:-1}]){
+    assert(!c.calculateProfit({...scored,market:{...m,...patch}}).ok)
+  }
+});
+t("快照排除空值、空字符串与非数值，保留真实零销量",()=>{
+  const date="2026-12-27";
+  const rows=[null,undefined,"",false,[],NaN,"坏值",Infinity].map(sales=>({date,sales,price:null,rating:""}));
+  const empty=c.aggregateSnapshots(rows,1,when)[0];
+  assert.strictEqual(empty.price,null);
+  assert.strictEqual(empty.sales,null);
+  assert.strictEqual(empty.rating,null);
+  rows.push({date,sales:0,rating:5},{date,sales:"20",price:12});
+  const valid=c.aggregateSnapshots(rows,1,when)[0];
+  assert.strictEqual(valid.sales,10);
+  assert.strictEqual(valid.rating,5);
+  assert.strictEqual(valid.price,12)
+});
+t("任一期缺销量或上期为零时环比为空，当期真实零可为负100%",()=>{
+  const previous=[{sales:20}],zero=[{sales:0}];
+  for(const missing of [[],[{sales:null}],[{},null,{sales:"N/A"}]]){
+    assert.strictEqual(c.compareSnapshots(missing,previous).current,null);
+    assert.strictEqual(c.compareSnapshots(missing,previous).delta,null);
+    assert.strictEqual(c.compareSnapshots(previous,missing).delta,null)
+  }
+  assert.strictEqual(c.compareSnapshots(previous,zero).delta,null);
+  assert.strictEqual(c.compareSnapshots(zero,previous).delta,-100);
+  assert.strictEqual(c.compareSnapshots([{sales:30}],previous).delta,50)
+});
+t("均价按币种合并多个市场，排除缺价与未知币种",()=>{
+  const products=[{marketId:"us",price:10},{marketId:"other",price:20},{marketId:"jp",price:1400},
+    {marketId:"us",price:null},{marketId:"us",price:""},{marketId:"unknown",price:50},{marketId:"jp",price:"缺失"}];
+  const result=c.priceMeans(products,[{id:"us",currency:"USD"},{id:"other",currency:"usd"},{id:"jp",currency:"JPY"}]);
+  assert.deepStrictEqual(JSON.parse(JSON.stringify(result)),[{currency:"USD",average:15,count:2},{currency:"JPY",average:1400,count:1}]);
+  assert.strictEqual(c.priceMeans(products,[]).length,0)
+});
+t("首日近 7 天趋势绘制一个有效圆点，空图保留空态入口",()=>{
+  const s=c.defaultState();
+  c.ensureTodaySnapshot(s,"demo",when);
+  const points=c.aggregateSnapshots(s.sources.demo.snapshots,7,when);
+  const svg=c.line(points);
+  assert.strictEqual((svg.match(/<circle /g)||[]).length,1);
+  assert(svg.includes("2026-12-27"));
+  assert.strictEqual(c.line(c.aggregateSnapshots([],7,when)),"")
+});
+t("缺日断线，零值与孤立数据点均可见",()=>{
+  const svg=c.line([{sales:0},{sales:null},{sales:20},{sales:30}]);
+  assert.strictEqual((svg.match(/<circle /g)||[]).length,3);
+  assert.strictEqual((svg.match(/ L /g)||[]).length,1)
+});
+t("权重小数精确合计，既不误拒 100 也不放过微量超额",()=>{
+  const good=c.computeWeightedScore(dims,{demand:"33.3",competition:"33.4",logistics:"33.3"});
+  assert(good.ok);
+  assert.strictEqual(good.score,33.3);
+  assert.strictEqual(c.parseWeights({demand:10.1,competition:89.9,logistics:1e-15}),null);
+  assert.strictEqual(c.parseWeights({demand:"99.9999999",competition:"1e-7",logistics:0}).logistics,0)
+});
+t("旧存储包含越界权重时仍保留商品并回到有效默认值",()=>{
+  const s=c.defaultState();
+  s.settings.weights={demand:150,competition:-50,logistics:0};
+  s.sources.demo.products[0].name="自有商品";
+  const restored=c.openSession({localStorage:storageFor(s)},when).state;
+  assert.strictEqual(restored.sources.demo.products[0].name,"自有商品");
+  assert.strictEqual(restored.settings.weights.demand,40);
+  assert(c.computeWeightedScore(dims,restored.settings.weights).ok)
+});
+t("恢复前保存的 JSON 可以重新导入并取回原始商品",()=>{
+  const current=c.defaultState(),next=c.defaultState(),store=storageFor(current);
+  current.sources.demo.products[0].name="备份商品";
+  next.sources.demo.products.length=0;
+  const first=c.restoreState(JSON.stringify(next),current,store,when);
+  assert(first.ok,first.message);
+  assert.strictEqual(first.state.sources.demo.products.length,0);
+  const second=c.restoreState(store.getItem(key+"-before-restore"),first.state,store,when);
+  assert(second.ok,second.message);
+  assert.strictEqual(second.state.sources.demo.products[0].name,"备份商品")
+});
 console.log("TOTAL PASS "+pass);if(process.exitCode)process.exit(process.exitCode);
