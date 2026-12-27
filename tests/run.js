@@ -1,0 +1,22 @@
+const assert=require("assert"),fs=require("fs"),vm=require("vm");
+const html=fs.readFileSync("dist/index.html","utf8"),script=html.split("<script>")[1].split("</script>")[0],w={};
+vm.runInNewContext(script,{window:w,globalThis:w,console,Date,JSON,Math,Number,String,Array,Object,Map,Set,RegExp,parseInt,parseFloat});
+const c=w.__ecCore;let pass=0;function t(name,fn){try{fn();pass++;console.log("PASS "+name)}catch(e){console.error("FAIL "+name+"\n"+e.stack);process.exitCode=1}}
+const m={id:"t",currency:"CNY",exchangeRate:1.2,exchangeDirection:"CNY_TO_LOCAL",commissionRate:.1,baseShipping:0,perKgFee:0,priceMin:1,priceMax:200,effectiveDate:"2026-01-01"};
+t("利润公式 K60 P100 佣金10%",()=>{const r=c.calculateProfit({price:100,purchasePrice:50,weightKg:2,market:m});assert.strictEqual(r.K,60);assert.strictEqual(r.netProfit,30);assert.strictEqual(r.targets["20"],85.71)});
+t("利润边界拒绝",()=>{assert(!c.calculateProfit({price:0,purchasePrice:1,weightKg:0,market:m}).ok);assert(!c.calculateProfit({price:1,purchasePrice:1,weightKg:0,market:{...m,commissionRate:1}}).ok);const r=c.calculateProfit({price:10,purchasePrice:50,weightKg:0,market:m});assert(r.ok&&r.negativeGrossMargin)});
+t("双向汇率",()=>{assert(Math.abs(c.resolveExchangeRate({...m,exchangeRate:7.2,exchangeDirection:"LOCAL_TO_CNY"})-1/7.2)<1e-12)});
+t("权重不等100拒算",()=>{const r=c.computeWeightedScore({demand:1,competition:2,logistics:3},{demand:40,competition:30,logistics:29});assert.strictEqual(r.errorCode,"invalid_weights")});
+t("缺维度无等级",()=>{const r=c.computeWeightedScore({demand:1,competition:null,logistics:3},{demand:40,competition:30,logistics:30});assert.strictEqual(r.ok,false);assert.strictEqual(r.grade,undefined)});
+t("规则分档位",()=>{assert.strictEqual(c.ruleGrade(59),"直接放弃");assert.strictEqual(c.ruleGrade(60),"谨慎考虑");assert.strictEqual(c.ruleGrade(70),"可以测款");assert.strictEqual(c.ruleGrade(80),"强烈推荐");assert.strictEqual(c.ruleGrade(90),"强烈推荐")});
+t("规则满分90和待补不缩放",()=>{const r=c.computeRuleScore({price:100,purchasePrice:1,weightKg:.5,sales30:1000,rating:4.7,competitorCount:5,riskLevel:"low"},m,c.calculateProfit({price:100,purchasePrice:1,weightKg:0,market:m}));assert.strictEqual(r.score,90);const z=c.computeRuleScore({price:100,riskLevel:"low"},m,{ok:false});assert(z.items.some(x=>x.status==="pending"));assert(z.score<90)});
+t("CSV公式注入",()=>{const s=c.toCsv([["a"],["=SUM(A1)"]]);assert(s.includes("\"'=SUM(A1)\""))});
+t("CSV校验错误行不入库",()=>{const h="market,store,productId,title,price,sales,rating,ratingCount,weightKg,source,captureTime,notes";const r=c.parseCompetitorImport([h,"us,s,C1,ok,9,2,4.5,1,.5,manual,2026-12-27,","us,s,C2,bad,9,2,6,1,.5,manual,2026-12-27,"].join("\n"),"csv");assert.strictEqual(r.rows.length,1);assert(r.errors.length)});
+t("竞品去重覆盖",()=>{const r=c.mergeCompetitors([{market:"us",productId:"x",captureTime:"2026-12-27",title:"a"}],[{market:"us",productId:"x",captureTime:"2026-12-27",title:"b"}]);assert.strictEqual(r.length,1);assert.strictEqual(r[0].title,"b")});
+t("旧状态迁移",()=>{const s=c.migrateState({schemaVersion:2,products:[{id:"old",name:"旧",price:9,sales:2}]});assert.strictEqual(s.schemaVersion,3);assert.strictEqual(s.sources.demo.products[0].source,"demo");assert.strictEqual(s.sources.imported.products.length,0);assert.strictEqual(s.markets.length,8)});
+t("损坏状态备份恢复",()=>{const v={"commerceos-demo-state-v3":"{bad"},st={getItem:k=>v[k]??null,setItem:(k,x)=>v[k]=x},s=c.loadStateFromStorage(st,"commerceos-demo-state-v3",123);assert.strictEqual(s.schemaVersion,3);assert.strictEqual(v["commerceos-demo-state-v3-broken-123"],"{bad")});
+t("空数据隐藏结论",()=>{assert.strictEqual(c.emptyConclusion([],"结论"),"");assert(c.emptyStateHtml("商品").includes("暂无商品"))});
+t("快照只记录当天且缺日为空",()=>{const s=c.defaultState(),d=Date.parse("2026-12-27T12:00:00Z");assert(c.ensureTodaySnapshot(s,"demo",d));const n=s.sources.demo.snapshots.length;assert(!c.ensureTodaySnapshot(s,"demo",d));assert.strictEqual(s.sources.demo.snapshots.length,n);assert.strictEqual(c.aggregateSnapshots(s.sources.demo.snapshots,7,d).filter(x=>x.sales!==null).length,1)});
+t("报告字段转义",()=>{const r=c.buildHtmlReport({source:"已导入",markets:[m],products:[{id:"x",name:"<img src=x>",marketId:"t",price:100,purchasePrice:50,weightKg:0}],competitors:[]});assert(!r.includes("<img src=x"));assert(r.includes("&lt;img"))});
+t("数组旧状态也能迁移",()=>{const s=c.migrateState([{id:"array-old",name:"数组旧商品",price:8}]);assert.strictEqual(s.sources.demo.products[0].id,"array-old")});
+console.log("TOTAL PASS "+pass);if(process.exitCode)process.exit(process.exitCode);
