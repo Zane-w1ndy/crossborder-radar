@@ -1,5 +1,51 @@
 # HANDOFF
 
+## Plus r6 四项修复 · 最终验收
+
+### 当前进度
+- P1-01 已完成。compareSelectionCandidates 遍历整个选择集合，将重复 ID 和超过 5 件有效商品写入 errors，在评分和导出前统一返回 ok=false、rows=[]、csv=""、markdown=""。失败前后状态不变。页面最多勾选五件的限制保留。
+- P1-02 已完成。profitBasis 增加同一缩放单位的整数 revenue，模拟器把精确 profit/revenue 交给 adBreakEven；roundRatio2 在 BigInt 有理数上完成两位小数四舍五入，最后转换为 Number。固定反例 80.30 / 20 = 4.015 输出 4.02，并覆盖临界两侧与精确 4.01。
+- 同源决策与理由。estimateAds 使用同一整数比值辅助函数计算保本 ROAS、ACOS 与 CPC，避免这些保本指标再次经过浮点半分边界。直接毛利率输入按其十进制值解释，不添加浮点容差。
+- P2-01 已完成。Q10 保留原断言，另加需求权重 100、竞争和物流权重 0，商品 A 缺重量仍无总分、等级和排名，CSV / Markdown 标注未评分和不排名；商品 B 正常输出 60 分、B 级、第 1 名。既有缺维度停算实现已满足此规则。
+- P2-02 已完成。新增 Q12，覆盖全零、负数、NaN 权重、重复 ID、六件商品，以及超限后仍能识别尾部重复 ID。各失败路径均断言空结果、空导出与状态不变。
+
+### 已改文件清单
+- dist/index.html，仅调整选择集合校验及精确保本计算辅助函数和调用处。
+- tests/run.js，更新 Q06 / Q07 的旧容错契约，追加 Q10 断言，新增 Q12、G13、G14。所有新期望值均为固定值。
+- HANDOFF.md，仅在顶部插入本节，保留原记录。
+
+### 验证结果与真实输出
+- 本次监督复核重新实跑 node tests/run.js，仍为 TOTAL PASS 217、FAIL_COUNT=0、EXIT_CODE=0。关键实现与 Q06/Q07/Q10/Q12/G13/G14 已重新检索，未发现遗漏，本次仅更新交接记录。
+- 基线实跑得到 TOTAL PASS 214。修复前新增回归曾触发 Q06、Q07、Q12、G13、G14 失败，证明能检出旧行为。修复后 node tests/run.js 退出码为 0，真实尾部输出如下。
+
+```text
+PASS G14 广告估算器按十进制毛利率舍入保本 ROAS、ACOS 和 CPC
+PASS V01 评分卡安全渲染、勾选、复制与下载
+PASS V02 模拟联动、亏损警示与无效输入清屏
+PASS V03 复制回退选中全文与切换来源清空旧结果
+PASS V04 模拟复制与警示中的币种转义
+PASS V05 最多勾选五件，应用权重后保留选择并重排
+PASS V06 缺维度与并列时页面表格与 CSV、Markdown 导出一致
+TOTAL PASS 217
+FAIL_COUNT=0
+EXIT_CODE=0
+```
+
+- 差异审计实测 OLD_TESTS_REMOVED_OUTSIDE_Q06_Q07=0；删除的 10 行全部位于 Q06 / Q07；Q10 原断言保留，未检出 assert(true)、常量断言或逻辑恒真兜底，CONSTANT_TRUE_MATCHES=0。
+- 离线自查实测 INLINE_SCRIPT=1、EXTERNAL_SCRIPT_OR_STYLESHEET=0、NETWORK_REFERENCES_UNCHANGED=true、DEMO_LABEL=true。HTML 内联脚本外的内容与 HEAD 完全一致，脚本语法检查通过。全套测试含页面 VM 与事件验证；本轮未做真实浏览器双击验收。
+- 三个文件均为有效 UTF-8，无 BOM，保留 CRLF。敏感字面量扫描 SENSITIVE_LITERAL_MATCHES=0；git diff --check 无输出，退出码 0。
+- 关键检索位置为 dist/index.html 第 605、1465、1470、1493、1951、1957、1962、2040、2924 行；tests/run.js 第 2289、2300、2329、2345、2372、2488、2504 行。
+
+### 下一步清单
+- 四项修复及本地验证已完成，无待补代码。
+- 按本轮任务范围保留工作区改动，未提交、未推送、未部署。
+
+### 关键约束
+- 本轮遵循指定三文件范围，Git 仅用于用户明确要求的只读状态和差异核查。
+- 保持单文件离线应用与演示数据标识，不引入外部网络依赖。
+- 不存在的商品 ID 继续提示且不占有效商品名额；重复选择和超过五件有效商品严格失败。
+- 本地未找到 plus-xc-ec-r6.md，按用户消息列明的四项复审问题及固定反例实现和验收。
+
 ## A-v3.6 选品对比与模拟 · 第二轮验收
 
 ### 当前进度

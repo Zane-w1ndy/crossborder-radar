@@ -2286,24 +2286,26 @@ t("Q05 空选择、单件和空白 ID 拒绝",()=>{
     if(Array.isArray(ids)&&ids.length===2)assert.match(r.warnings.join(""),/ID 不能为空/)
   }
 });
-t("Q06 重复与不存在的 ID 提示且不占名额",()=>{
+t("Q06 重复 ID 拒绝对比，不存在的 ID 仍提示",()=>{
   const s=choiceState();
   s.sources.imported.products=[{...pricingItem,id:"D"}];
-  const r=c.compareSelectionCandidates(s,["A","D","A","B"]);
-  assert.deepStrictEqual(Array.from(r.rows,x=>x.productId),["A","B"]);
-  assert.match(r.warnings.join(" "),/不存在商品 D.*重复商品 ID A/);
-  const short=c.compareSelectionCandidates(s,["A","A","D"]);
-  assert(!short.ok&&short.warnings.length===2);
+  const r=comparisonError(s,["A","D","A","B"],/重复商品 ID A/);
+  assert.match(r.warnings.join(" "),/不存在商品 D/);
+  const short=comparisonError(s,["A","A","D"],/重复商品 ID A/);
+  assert.match(short.errors.join(" "),/2 至 5/);assert.match(short.warnings.join(" "),/不存在商品 D/);
   s.sources.demo.products.push({...pricingItem,id:"A"});
   const conflict=c.compareSelectionCandidates(s,["A","B"]);
   assert(!conflict.ok);assert.match(conflict.warnings.join(""),/ID 重复/)
 });
-t("Q07 超限只取前五件有效商品",()=>{
+t("Q07 超过五件有效商品整组拒绝，不存在的 ID 不占名额",()=>{
   const s=choiceState();
   for(const id of ["D","E","F"])s.sources.demo.products.push({...pricingItem,id});
-  const r=c.compareSelectionCandidates(s,["无","C","C","B","D","E","F","A"]);
-  assert.deepStrictEqual(Array.from(r.rows,x=>x.productId).sort(),["B","C","D","E","F"]);
-  assert.match(r.warnings.join(""),/截取前 5/);assert.strictEqual(c.parseCsv(r.csv).rows.length,6)
+  const r=comparisonError(s,["无","C","C","B","D","E","F","A"],/超过 5 件/);
+  assert.match(r.errors.join(" "),/重复商品 ID C/);assert.match(r.warnings.join(" "),/不存在商品 无/);
+  const five=c.compareSelectionCandidates(s,["无","C","B","D","E","F"]);
+  assert.strictEqual(five.ok,true);assert.match(five.warnings.join(" "),/不存在商品 无/);
+  assert.deepStrictEqual(Array.from(five.rows,x=>x.productId).sort(),["B","C","D","E","F"]);
+  assert.strictEqual(c.parseCsv(five.csv).rows.length,6)
 });
 t("Q08 CSV 名称、编号和市场防公式注入",()=>{
   const s=choiceState(),[a,b]=s.sources.demo.products;
@@ -2340,6 +2342,15 @@ t("Q10 全部缺维度仍可导出不产生假排名，零权重维度缺失仍�
   assert(z.ok);assert.deepStrictEqual(Array.from(z.rows,x=>[x.productId,x.score,x.rank]),[["B",100,1],["A",null,null]]);
   assert.deepStrictEqual(Array.from(z.rows[1].missing),["物流成本占比"]);assert.match(z.markdown,/不排名.*未评分（数据不足）/);
   assert(!z.markdown.includes("总分 null"))
+  const demandOnly=c.compareSelectionCandidates(t2,["A","B"],{demand:100,competition:0,logistics:0});
+  assert.strictEqual(demandOnly.ok,true);
+  assert.deepStrictEqual(Array.from(demandOnly.rows,x=>[x.productId,x.score,x.grade,x.rank]),[["B",60,"B",1],["A",null,null,null]]);
+  const csv=c.parseCsv(demandOnly.csv);
+  assert.deepStrictEqual(Array.from(csv.rows.slice(1),x=>[x[1],x[2],x[11],x[12],x[13]]),[
+    ["1","B","60","B",""],["不排名","A","未评分（数据不足）","未评分（数据不足）","物流成本占比"]
+  ]);
+  assert.match(demandOnly.markdown,/第 1 名 · 滤杯 · B · t · 总分 60 B/);
+  assert.match(demandOnly.markdown,/不排名 · 收纳箱 · A · t · 未评分（数据不足）/)
 });
 t("Q11 并列跳号同步到 CSV 与 Markdown，精确小数权重可用",()=>{
   const s=choiceState();Object.assign(s.sources.demo.products[1],{demandScore:90.01,competitorCount:4});
@@ -2350,6 +2361,26 @@ t("Q11 并列跳号同步到 CSV 与 Markdown，精确小数权重可用",()=>{
   assert(w.ok);assert.strictEqual(w.weightText,"需求 33.3% · 竞争 33.4% · 物流 33.3%");
   assert.deepStrictEqual(Array.from(w.rows,x=>[x.productId,x.score]),[["A",90],["B",83.3]]);
   assert.strictEqual(w.rows[0].rank,1)
+});
+function comparisonError(s,ids,pattern,weights){
+  const before=JSON.stringify(s),r=c.compareSelectionCandidates(s,ids,weights);
+  assert.strictEqual(r.ok,false);assert.match(r.errors.join(" "),pattern);
+  assert(Array.isArray(r.rows));assert.deepStrictEqual([r.rows.length,r.csv,r.markdown],[0,"",""]);
+  assert.strictEqual(JSON.stringify(s),before);
+  return r
+}
+t("Q12 非法权重、重复 ID 与六件有效商品均拒绝，状态不变且无导出",()=>{
+  const s=choiceState();
+  for(const id of ["D","E","F"])s.sources.demo.products.push({...pricingItem,id});
+  for(const weights of [
+    {demand:0,competition:0,logistics:0},
+    {demand:-1,competition:51,logistics:50},
+    {demand:NaN,competition:50,logistics:50}
+  ])comparisonError(s,["A","B"],/权重/,weights);
+  comparisonError(s,["A","A","B"],/重复商品 ID A/);
+  comparisonError(s,["A","B","C","D","E","F"],/超过 5 件/);
+  const late=comparisonError(s,["A","B","C","D","E","F","B"],/重复商品 ID B/);
+  assert.match(late.errors.join(" "),/超过 5 件/)
 });
 const campaignInput=Object.freeze({discountPct:10,coupon:10,adSpend:100,targetMarginPct:10});
 function campaignError(s,id,params,pattern){
@@ -2453,6 +2484,33 @@ t("G12 折后价舍入为零拒绝，亏损叠加目标给出提高幅度",()=>{
   assert.match(r.warnings.join(" "),/低于保本价 66\.67/);
   assert.match(r.warnings.join(" "),/广告前利润率未达标，折后价至少需提高 25\.72 CNY/);
   assert.strictEqual(r.breakEvenRoas,null)
+});
+t("G13 保本 ROAS 在 4.015 进位，临界点两侧按未舍入利润计算",()=>{
+  const s=choiceState(),p=s.sources.demo.products[0];
+  s.markets[0].exchangeRate=1;p.purchasePrice=52.27;
+  const params={discountPct:19.7},r=c.simulateCampaign(s,"A",params);
+  assert.strictEqual(r.ok,true);
+  assert.deepStrictEqual([r.originalPrice,r.discountedPrice,r.netProfit,r.breakEvenAcos],[100,80.3,20,24.91]);
+  assert.strictEqual(r.breakEvenRoas,4.02);
+  for(const [cost,expected] of [[52.269,4.01],[52.271,4.02]]){
+    p.purchasePrice=cost;
+    const near=c.simulateCampaign(s,"A",params);
+    assert.deepStrictEqual([near.ok,near.netProfit,near.breakEvenRoas],[true,20,expected])
+  }
+  p.purchasePrice=52.18;
+  const exact=c.simulateCampaign(s,"A",{discountPct:19.8});
+  assert.deepStrictEqual([exact.ok,exact.discountedPrice,exact.netProfit,exact.breakEvenRoas],[true,80.2,20,4.01])
+});
+t("G14 广告估算器按十进制毛利率舍入保本 ROAS、ACOS 和 CPC",()=>{
+  const input={price:100,ctr:.05,cvr:1,cpc:1};
+  const r=c.estimateAds({...input,grossMargin:.24906600249066002});
+  assert.strictEqual(r.ok,true);assert.strictEqual(r.breakEvenRoas,4.02);
+  const half=c.estimateAds({...input,grossMargin:.04015});
+  assert.deepStrictEqual([half.ok,half.breakEvenAcos,half.breakEvenCpc,half.breakEvenAcosRatio],[true,4.02,4.02,.04015]);
+  for(const [grossMargin,expected] of [[.32,3.13],[.32000000000000006,3.12],[.31999999999999995,3.13],[.24906600249066005,4.01]]){
+    const near=c.estimateAds({...input,grossMargin});
+    assert.deepStrictEqual([near.ok,near.breakEvenRoas],[true,expected])
+  }
 });
 t("V01 评分卡安全渲染、勾选、复制与下载",()=>{
   const s=choiceState();s.sources.demo.products[0].name="=箱|[1]<b>";

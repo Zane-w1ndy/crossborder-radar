@@ -602,10 +602,10 @@ function profitBasis(x){
   var u=fixed.unit,[purchase,fx,base,kg,perKg,price,commission]=fixed.values;
   var inverse=m.exchangeDirection==="LOCAL_TO_CNY",factor=inverse?fx:1n,scale=u*u*factor;
   var cost=(inverse?purchase*u*u:purchase*fx)+(base*u+kg*perKg)*factor;
-  var proceeds=(u-commission)*u*factor,profit=price*(u-commission)*factor-cost;
-  var K=decimalRatio(cost,scale),net=decimalRatio(profit,scale),margin=decimalRatio(profit,price*u*factor);
+  var proceeds=(u-commission)*u*factor,profit=price*(u-commission)*factor-cost,revenue=price*u*factor;
+  var K=decimalRatio(cost,scale),net=decimalRatio(profit,scale),margin=decimalRatio(profit,revenue);
   if(![K,net,margin,K/(1-Number(m.commissionRate))].every(finite))return{ok:false,errorCode:"invalid_cost",message:"金额超出计算范围"};
-  return{ok:true,K,net,margin,cost,profit,proceeds,scale,rate,currency:m.currency}
+  return{ok:true,K,net,margin,cost,profit,revenue,proceeds,scale,rate,currency:m.currency}
 }
 function profitFloor(basis,rate=0n,unit=1n){
   return minimumCentPrice(basis.cost*unit,basis.proceeds*unit-rate*basis.scale)
@@ -1461,9 +1461,15 @@ function optimizeTitle(raw,platformKey){
   base.ok=true;return base
 }
 // ⑦ 广告估算器。CTR、CVR、毛利率用 0–1 比例；分母 ≤ 0 一律返回中文错误，绝不产生 NaN。
-function breakEvenAcosPct(margin){return r2(margin*100)}
-function adBreakEven(margin){
-  return{breakEvenRoas:margin>0?r2(1/margin):null,breakEvenAcos:margin>=0?breakEvenAcosPct(margin):null}
+// 非负比值用整数判断半分进位，舍入完成后才转回 Number。
+function roundRatio2(n,d){return decimalNumber((200n*n+d)/(2n*d),2)}
+function breakEvenAcosPct(margin){
+  var fixed=decimalUnits([margin]);
+  return roundRatio2(fixed.values[0]*100n,fixed.unit)
+}
+function adBreakEven(profit,revenue){
+  return{breakEvenRoas:profit>0n?roundRatio2(revenue,profit):null,
+    breakEvenAcos:profit>=0n?roundRatio2(profit*100n,revenue):null}
 }
 function estimateAds(input){
   input=input||{};
@@ -1481,11 +1487,11 @@ function estimateAds(input){
   // 每次点击的净收益精确到共同单位的三次方。显示按分舍入，盈亏按舍入前的符号判断。
   var fixed=decimalUnits([price,margin,cvr,cpc]),[p,m,v,cost]=fixed.values,u2=fixed.unit*fixed.unit;
   var threshold=p*m*v,delta=threshold-cost*u2;
-  var gross=decimalNumber(p*m,2*fixed.places),cpcBE=decimalNumber(threshold,3*fixed.places);
+  var gross=decimalNumber(p*m,2*fixed.places);
   var adCost=decimalRatio(cost,v),net=decimalRatio(delta,u2*v);
   var funnel=ctr*cvr,roas=price/adCost,acos=adCost/price;
-  var out={ok:true,funnel:funnel,clickPerOrder:r2(1/cvr),...adBreakEven(margin),breakEvenAcosRatio:margin,
-    adCostPerOrder:r2(adCost),grossPerOrder:r2(gross),netPerOrder:r2(net)+0,actualRoas:r2(roas),actualAcos:r2(acos*100),breakEvenCpc:r2(cpcBE),profitable:delta>=0n,
+  var out={ok:true,funnel:funnel,clickPerOrder:r2(1/cvr),...adBreakEven(p*m,p*fixed.unit),breakEvenAcosRatio:margin,
+    adCostPerOrder:r2(adCost),grossPerOrder:r2(gross),netPerOrder:r2(net)+0,actualRoas:r2(roas),actualAcos:r2(acos*100),breakEvenCpc:roundRatio2(threshold,u2*fixed.unit),profitable:delta>=0n,
     message:delta===0n?"当前参数下每单广告净利为零，恰好保本":delta>0n?"当前参数下每单广告净利为正，可放量后持续观察实际 ROAS 是否高于保本线":"当前参数下每单广告净利为负，需降低 CPC、提升转化率或客单价"};
   var keys=["clickPerOrder","breakEvenRoas","adCostPerOrder","grossPerOrder","netPerOrder","actualRoas","actualAcos","breakEvenCpc"];
   if(!keys.every(function(k){return finite(out[k])}))return err("out_of_range","参数超出可计算范围，请缩小输入数值");
@@ -1942,13 +1948,13 @@ function comparisonMetric(row,key){
 function compareSelectionCandidates(state,productIds,weights){
   var scope=selectionScope(state),errors=[],warnings=[],seen=new Set(),items=[];
   for(var id of Array.isArray(productIds)?productIds:[]){
-    if(seen.has(id)){warnings.push("已跳过重复商品 ID "+(typeof id==="string"?id:""));continue}
+    if(seen.has(id)){errors.push("重复商品 ID "+(typeof id==="string"?id:""));continue}
     seen.add(id);
     var item=scope.lookup(id);
     if(item.error){warnings.push(item.error);continue}
-    if(items.length===5){warnings.push("超过 5 件，已截取前 5 件有效商品");break}
     items.push(item)
   }
+  if(items.length>5)errors.push("有效商品超过 5 件，请选择 2 至 5 件不同的有效商品");
   if(items.length<2)errors.push("请选择 2 至 5 件不同的有效商品");
   var input=weights===undefined?state?.settings?.weights:weights;
   var w=COMPARE_AXES.every(a=>parseDecimalNumber(input?.[a.key])!==null)?parseWeights(input):null;
@@ -2031,7 +2037,7 @@ function simulateCampaign(state,productId,params){
   if(discountedPrice<=0)return fail("折后价必须大于 0，请降低折扣或优惠券金额");
   var basis=profitBasis({price:discountedPrice,purchasePrice:p.purchasePrice,weightKg:p.weightKg,market:m});
   if(!basis.ok)return fail(basis.message);
-  var pr=profitSummary(basis),ads=adBreakEven(pr.netMargin);
+  var pr=profitSummary(basis),ads=adBreakEven(basis.profit,basis.revenue);
   if(pr.breakEvenPrice===null)return fail(pr.breakEvenReason);
   if(!finite(pr.netMargin*100)||(basis.profit>0n&&!finite(ads.breakEvenRoas)))return fail("利润率或保本 ROAS 超出可计算范围");
   if(pr.negativeGrossMargin)warnings.push("折后价低于保本价 "+pr.breakEvenPrice+" "+m.currency+"，未投广告已亏损。");
