@@ -1226,4 +1226,58 @@ t("R2-P2-04 UTC 跨四位年份拒绝解析和恢复，合法边界保留",()=>{
   assert.strictEqual(c.dateOnly("9999-12-31T22:59:59-01:00"),"9999-12-31");
   assert.strictEqual(c.dateOnly("0000-01-01T01:00:00+01:00"),"0000-01-01");
 });
+// A-01 竞品 CSV 表头须按规范字段判重，不能让后列覆盖前列。
+{
+  const fields=[...Object.keys(comp),"currency"],values=[...Object.values(comp),"USD"];
+  const chinese=["市场","店铺","商品编号","标题","价格","销量","评分","评分数","重量","来源","采集时间","备注","币种"];
+  function priceCsv(first,second){
+    return "market,store,productId,title,"+first+","+second+",sales,rating,ratingCount,weightKg,source,captureTime\n"+
+      "us,s,I1,ok,10,99,3,4.5,2,.5,manual,2026-12-27";
+  }
+  for(const second of ["价格","price"])t("A-01 WB 拒绝第 5、6 列 price,"+second,()=>{
+    const result=c.parseCompetitorImport(priceCsv("price",second),"csv");
+    assert.strictEqual(result.rows.length,0);
+    assert.deepStrictEqual(Array.from(result.errors),["表头重复：price 同时出现在第 5 列（price）与第 6 列（"+second+"）"]);
+  });
+  t("A-01 大小写和空格归一后保留所有冲突列的原名",()=>{
+    const csv=c.toCsv([[...fields," Price ","PRICE","rating_count"],[...values,10,99,3]]);
+    const r=c.parseCompetitorImport(csv,"csv");
+    assert.strictEqual(r.rows.length,0);
+    assert(r.errors.includes("表头重复：price 同时出现在第 5 列（price）与第 14 列（ Price ）与第 15 列（PRICE）"));
+    assert(r.errors.includes("表头重复：ratingCount 同时出现在第 8 列（ratingCount）与第 16 列（rating_count）"));
+  });
+  t("A-01 逐一拒绝 13 个规范字段的中英文重复列",()=>{
+    fields.forEach((field,i)=>{
+      const csv=c.toCsv([[...fields,chinese[i]],[...values,values[i]]]);
+      const r=c.parseCompetitorImport(csv,"csv");
+      assert.strictEqual(r.rows.length,0,field);
+      const label=field==="market"?"市场列重复":field==="currency"?"币种列重复":"表头重复";
+      assert.deepStrictEqual(Array.from(r.errors),[label+"："+field+" 同时出现在第 "+(i+1)+" 列（"+field+"）与第 14 列（"+chinese[i]+"）"]);
+    });
+  });
+  t("A-01 矩阵遇重量别名重复整批拒绝",()=>{
+    const csv=c.toCsv([[...fields,"weight_kg"],[...values,1],[...values,2]]);
+    const r=c.parseCompetitorImport(csv,"csv",true,c.defaultState().markets);
+    assert.strictEqual(r.rows.length,0);
+    assert.match(r.errors[0],/weightKg.*第 9 列（weightKg）.*第 14 列（weight_kg）/);
+  });
+  for(const [name,headers] of [["英文",fields],["中文",chinese]])t("A-01 "+name+"单列正常导入且忽略空列和前缀",()=>{
+    const csv=c.toCsv([[...headers,""," ","price_usd","sales_note"],[...values,"","",99,999]]);
+    const r=c.parseCompetitorImport(csv,"csv");
+    assert.strictEqual(r.errors.length,0);
+    assert.strictEqual(r.rows.length,1);
+    assert.deepStrictEqual({...r.rows[0]},{...comp,currency:"USD"});
+  });
+  t("A-01 重复表头不覆盖同键竞品或切换数据源",()=>{
+    const s=c.defaultState();
+    assert.strictEqual(c.importCompetitors(s,JSON.stringify([comp]),"json").rows.length,1);
+    s.activeSource="demo";
+    const existing=s.sources.imported.competitors,before=JSON.stringify(s);
+    const r=c.importCompetitors(s,priceCsv("price","价格"),"csv");
+    assert.strictEqual(s.sources.imported.competitors,existing);
+    assert.strictEqual(JSON.stringify(s),before);
+    assert.strictEqual(r.rows.length,0);
+    assert.match(r.errors[0],/表头重复：price/);
+  });
+}
 console.log("TOTAL PASS "+pass);if(process.exitCode)process.exit(process.exitCode);

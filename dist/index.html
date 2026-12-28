@@ -10,7 +10,7 @@ var PRODUCT_STATUS={active:"已启用",inactive:"已下架",warn:"待优化",dra
 var RULE={strong:80,test:70,cautious:60},WEIGHT={S:85,A:70,B:55};
 var SCORE_PRECISION=1,RULE_MAX_PENDING=0,INSUFFICIENT_GRADE="数据不足，暂不评级";
 var FIELDS=["market","store","productId","title","price","sales","rating","ratingCount","weightKg","source","captureTime","notes"];
-var ALIASES={market:["market","市场"],store:["store","店铺"],productId:["productId","product_id","商品ID","商品 id","商品编号"],title:["title","标题","商品标题"],price:["price","价格"],sales:["sales","销量"],rating:["rating","评分"],ratingCount:["ratingCount","rating_count","评分数"],weightKg:["weightKg","weight_kg","重量kg","重量"],source:["source","来源"],captureTime:["captureTime","capture_time","采集时间"],notes:["notes","备注"]};
+var ALIASES={market:["market","市场"],store:["store","店铺"],productId:["productId","product_id","商品ID","商品 id","商品编号"],title:["title","标题","商品标题"],price:["price","价格"],sales:["sales","销量"],rating:["rating","评分"],ratingCount:["ratingCount","rating_count","评分数"],weightKg:["weightKg","weight_kg","重量kg","重量"],source:["source","来源"],captureTime:["captureTime","capture_time","采集时间"],notes:["notes","备注"],currency:["currency","币种"]};
 var MARKETS=[{id:"us",name:"美国",currency:"USD",exchangeRate:.139,exchangeDirection:"CNY_TO_LOCAL",rateText:"1 CNY = 0.139 USD",commissionRate:.1,baseShipping:4.5,perKgFee:6.8,priceMin:12,priceMax:180,effectiveDate:"2026-01-01"},{id:"gb",name:"英国",currency:"GBP",exchangeRate:.109,exchangeDirection:"CNY_TO_LOCAL",rateText:"1 CNY = 0.109 GBP",commissionRate:.12,baseShipping:4.2,perKgFee:6.2,priceMin:10,priceMax:150,effectiveDate:"2026-01-01"},{id:"jp",name:"日本",currency:"JPY",exchangeRate:21.6,exchangeDirection:"CNY_TO_LOCAL",rateText:"1 CNY = 21.60 JPY",commissionRate:.085,baseShipping:380,perKgFee:520,priceMin:1200,priceMax:22000,effectiveDate:"2026-01-01"},{id:"kr",name:"韩国",currency:"KRW",exchangeRate:190,exchangeDirection:"CNY_TO_LOCAL",rateText:"1 CNY = 190 KRW",commissionRate:.11,baseShipping:650,perKgFee:880,priceMin:12000,priceMax:190000,effectiveDate:"2026-01-01"},{id:"au",name:"澳大利亚",currency:"AUD",exchangeRate:.21,exchangeDirection:"CNY_TO_LOCAL",rateText:"1 CNY = 0.210 AUD",commissionRate:.105,baseShipping:5.2,perKgFee:7.5,priceMin:15,priceMax:220,effectiveDate:"2026-01-01"},{id:"ca",name:"加拿大",currency:"CAD",exchangeRate:.19,exchangeDirection:"CNY_TO_LOCAL",rateText:"1 CNY = 0.190 CAD",commissionRate:.1,baseShipping:4.8,perKgFee:7.1,priceMin:14,priceMax:200,effectiveDate:"2026-01-01"},{id:"de",name:"德国",currency:"EUR",exchangeRate:.128,exchangeDirection:"CNY_TO_LOCAL",rateText:"1 CNY = 0.128 EUR",commissionRate:.13,baseShipping:4.4,perKgFee:6.4,priceMin:11,priceMax:170,effectiveDate:"2026-01-01"},{id:"sg",name:"新加坡",currency:"SGD",exchangeRate:.185,exchangeDirection:"CNY_TO_LOCAL",rateText:"1 CNY = 0.185 SGD",commissionRate:.1,baseShipping:3.2,perKgFee:4.8,priceMin:10,priceMax:145,effectiveDate:"2026-01-01"}];
 function clone(x){return JSON.parse(JSON.stringify(x))}
 function esc(x){return String(x==null?"":x).replace(/[&<>'"]/g,function(c){return{"&":"&amp;","<":"&lt;",">":"&gt;","'":"&#39;",'"':"&quot;"}[c]})}
@@ -539,7 +539,20 @@ function parseCsv(text){
 }
 function compKey(c){c=c||{};return JSON.stringify([marketKey(c.market),String(c.productId==null?"":c.productId),String(c.captureTime==null?"":c.captureTime)])}
 function legacyCompKey(c){c=c||{};return[String(c.market),String(c.productId),String(c.captureTime)].join("|")}
-function headerMap(h){var o={};h.forEach(function(x,i){Object.keys(ALIASES).forEach(function(k){if(ALIASES[k].some(function(a){return String(a).toLowerCase()===String(x).trim().toLowerCase()}))o[k]=i})});return o}
+function headerMap(headers){
+  var map={},errors=[],names=headers.map(function(h){return h.trim().toLowerCase()});
+  Object.keys(ALIASES).forEach(function(k){
+    var aliases=ALIASES[k].map(function(a){return a.toLowerCase()}),columns=[];
+    names.forEach(function(name,i){if(name&&aliases.includes(name))columns.push(i)});
+    if(columns.length===1)map[k]=columns[0];
+    if(columns.length>1){
+      var label=k==="market"?"市场列重复":k==="currency"?"币种列重复":"表头重复";
+      var places=columns.map(function(i){return "第 "+(i+1)+" 列（"+headers[i]+"）"});
+      errors.push(label+"："+k+" 同时出现在"+places.join("与"))
+    }
+  });
+  return{map:map,errors:errors}
+}
 function competitorErrors(x){
   var lengths={market:40,store:100,productId:80,title:200,source:200,captureTime:40,notes:500},bad=[];
   Object.keys(lengths).forEach(function(k){
@@ -592,11 +605,9 @@ function parseCompetitorImport(text,format,forMatrix,markets){
     }else{
       var parsed=parseCsv(text);
       if(!parsed.rows.length)return{rows:[],errors:parsed.errors.length?parsed.errors:["CSV 为空"]};
-      if(marketFields(parsed.rows[0]).length>1)return{rows:[],errors:["市场列重复，请只保留一列"]};
-      var map=headerMap(parsed.rows[0]),missing=FIELDS.filter(function(k){return k!=="notes"&&map[k]==null});
-      var columns=currencyFields(parsed.rows[0]);
-      if(columns.length>1)return{rows:[],errors:["币种列重复，请只保留一列"]};
-      if(columns.length)map.currency=parsed.rows[0].indexOf(columns[0]);
+      var header=headerMap(parsed.rows[0]);
+      if(header.errors.length)return{rows:[],errors:header.errors};
+      var map=header.map,missing=FIELDS.filter(function(k){return k!=="notes"&&map[k]==null});
       errors=parsed.errors.slice();
       if(missing.length)return{rows:[],errors:["缺少表头："+missing.join("、")].concat(errors)};
       for(var i=1;i<parsed.rows.length;i++){
