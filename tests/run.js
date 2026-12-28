@@ -675,4 +675,26 @@ t("r4-P1-2 无商品可归属时旧输入完整存入 unassigned 与 legacyBacku
   assert.strictEqual(m2.penetrate.unassigned[0].category,"baby");
   assert(JSON.stringify(m2.penetrate).includes("暂无商品时的旧评论-异味刺鼻"));
 });
+t("r5-P1 表单汇率解析与校验规则一致：1e-7 小汇率可保存改名，0 和负值明确拒绝",()=>{
+  assert.strictEqual(c.parseMarketRateInput("1e-7"),1e-7);
+  assert.strictEqual(c.parseMarketRateInput("0.0000001"),1e-7);
+  assert.strictEqual(c.parseMarketRateInput(""),null);
+  assert.throws(()=>c.parseMarketRateInput("0"),(e)=>e.fieldId==="mr");
+  assert.throws(()=>c.parseMarketRateInput("-0.5"),(e)=>e.fieldId==="mr");
+  assert.throws(()=>c.parseMarketRateInput("abc"),(e)=>e.fieldId==="mr");
+  for(const r of [1e-7,1e-10,1e-6,0.5,7.8]){
+    assert.strictEqual(typeof c.parseMarketRateInput(String(r)),"number");
+  }
+});
+t("r5-P1 恢复后的 1e-7 小汇率市场经表单保存路径只改名称也能成功且汇率不丢",()=>{
+  const st=c.openSession(JSON.stringify({schemaVersion:3,markets:[{id:"M-SMALL",name:"测试小汇率",currency:"USD",exchangeRate:1e-7,exchangeDirection:"CNY_TO_LOCAL",commissionRate:0.05,baseShipping:1,perKgFee:2,priceMin:1,priceMax:100}],products:[]}),null).state||null;
+  const base=st?st.markets[0]:c.normMarket({id:"M-SMALL",name:"测试小汇率",currency:"USD",exchangeRate:1e-7,exchangeDirection:"CNY_TO_LOCAL",commissionRate:0.05,baseShipping:1,perKgFee:2,priceMin:1,priceMax:100});
+  const s={markets:[Object.assign({},base,{exchangeRate:c.parseMarketRateInput(String(base.exchangeRate))})]};
+  const before=s.markets.length;
+  const r=c.saveMarketFormValues({id:"M-SMALL",name:"只改了名称",currency:base.currency,exchangeRate:c.parseMarketRateInput("1e-7"),exchangeDirection:base.exchangeDirection,commissionRate:base.commissionRate,baseShipping:base.baseShipping,perKgFee:base.perKgFee,priceMin:base.priceMin,priceMax:base.priceMax,effectiveDate:base.effectiveDate},s,s.markets[0]);
+  assert.strictEqual(r.ok,true);
+  assert.strictEqual(s.markets.length,before);
+  assert.strictEqual(s.markets[0].exchangeRate,1e-7);
+  assert.strictEqual(s.markets[0].name,"只改了名称");
+});
 console.log("TOTAL PASS "+pass);if(process.exitCode)process.exit(process.exitCode);

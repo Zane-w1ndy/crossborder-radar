@@ -1010,7 +1010,7 @@ Object.assign(root.__ecCore,{top10Concentration:top10Concentration,priceQuantile
   buildSelectionReport:buildSelectionReport,REPORT_METHODS:REPORT_METHODS.slice(),REPORT_DISCLAIMER:REPORT_DISCLAIMER});
 Object.assign(root.__ecCore,{normMarket:normMarket,normProduct:normProduct,validateMarketValues:validateMarketValues,
   saveMarketRecord:saveMarketRecord,saveProductRecord:saveProductRecord,isMarketReferenced:isMarketReferenced,isProductReferenced:isProductReferenced,
-  marketForm:marketForm,productForm:productForm,saveMarketFormValues:saveMarketFormValues,saveProductFormValues:saveProductFormValues,
+  marketForm:marketForm,productForm:productForm,saveMarketFormValues:saveMarketFormValues,saveProductFormValues:saveProductFormValues,parseMarketRateInput:parseMarketRateInput,
   compKey:compKey,legacyCompKey:legacyCompKey,parseCsv:parseCsv,dateOnly:dateOnly,radar:radar,overviewView:overviewView,
   SCORE_PRECISION:SCORE_PRECISION,RULE_MAX_PENDING:RULE_MAX_PENDING,INSUFFICIENT_GRADE:INSUFFICIENT_GRADE,
   ceilCentToMeet:ceilCentToMeet,normalizeMarkets:normalizeMarkets,migrateStateWithReport:migrateStateWithReport,
@@ -1114,9 +1114,17 @@ function marketForm(m,opts){
     input("生效日期","mdate",m.effectiveDate||"","date")+'</div>'
 }
 function saveMarketFormValues(values,stateObj,old){return saveMarketRecord(stateObj,values,old)}
+// 表单汇率解析与 validateMarketValues 统一口径：正有限数（允许 1e-7 等小汇率，不设 1e-6 下限），空值交由 mrMissing 处理。
+function parseMarketRateInput(raw){
+  var s=String(raw==null?"":raw).trim();
+  if(s==="")return null;
+  var n=Number(s);
+  if(!finite(n)||n<=0)throw formError("汇率数值必须是大于 0 的正有限数字","mr");
+  return n
+}
 function saveMarket(old){
   try{
-    var vals={id:$("#mi").value.trim(),name:$("#mn").value.trim(),currency:$("#mc").value.trim(),exchangeRate:num("mr",.000001),
+    var vals={id:$("#mi").value.trim(),name:$("#mn").value.trim(),currency:$("#mc").value.trim(),exchangeRate:parseMarketRateInput($("#mr").value),
       exchangeDirection:$("#md").value,rateText:$("#mt").value.trim(),commissionRate:null,
       baseShipping:num("ms",0),perKgFee:num("mk",0),priceMin:num("mmin",0),priceMax:num("mmax",0),effectiveDate:$("#mdate").value.trim()};
     var mfRaw=$("#mf").value.trim(),mf=num("mf",0,99.99);
