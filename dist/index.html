@@ -18,13 +18,20 @@ function finite(x){return typeof x==="number"&&Number.isFinite(x)} function pres
 function record(x){return x!==null&&typeof x==="object"&&!Array.isArray(x)}
 function r2(x){var n=Number(x);if(!Number.isFinite(n)||Math.abs(n)>1e14)return n;return Math.round((n+Number.EPSILON)*100)/100}
 var MAX_SAFE_PRICE=1e12;
-function decimalSumAtLeastOne(values){
+// 各输入按十进制对齐到同一单位，支持科学计数法。只在返回业务结果时转回 Number。
+function decimalUnits(values){
   var parts=values.map(function(n){
-    var ex=String(n).split("e"),digits=ex[0].split("."),frac=digits[1]||"";
+    var ex=String(Number(n)).split("e"),digits=ex[0].split("."),frac=digits[1]||"";
     return{value:BigInt(digits[0]+frac),places:frac.length-Number(ex[1]||0)}
-  }),scale=Math.max.apply(null,parts.map(function(p){return p.places}));
-  var sum=parts.reduce(function(acc,p){return acc+p.value*10n**BigInt(scale-p.places)},0n);
-  return sum>=10n**BigInt(scale)
+  }),places=parts.reduce(function(n,p){return Math.max(n,p.places)},0);
+  return{places:places,unit:10n**BigInt(places),values:parts.map(function(p){return p.value*10n**BigInt(places-p.places)})}
+}
+function decimalNumber(value,places){return Number(String(value)+"e-"+places)}
+// 仅在输出时将定点比值转为浮点数，先做整数除法，避免极大分子、分母分别溢出。
+function decimalRatio(n,d){
+  if(n===0n)return 0;
+  var places=Math.max(0,20+String(d).length-String(n<0n?-n:n).length);
+  return decimalNumber(n*10n**BigInt(places)/d,places)
 }
 function ceilCentToMeet(x,meetsFloor){
   x=Number(x);
@@ -41,29 +48,36 @@ function ceilCentToMeet(x,meetsFloor){
 }
 // 净分母 = 1 - feeRate - commissionRate - targetRate；分母非正或超出安全金额范围一律返回不可计算，绝不返回假价格。
 function computeFloorPrice(K,feeRate,commissionRate,targetRate){
-  feeRate=Number(feeRate||0);commissionRate=Number(commissionRate||0);targetRate=Number(targetRate||0);K=Number(K);
-  function fail(code,reason){return{ok:false,price:null,code:code,reason:reason}}
-  if(![K,feeRate,commissionRate,targetRate].every(function(n){return Number.isFinite(n)&&n>=0}))return fail("invalid_input","成本或费率参数无效");
-  if(decimalSumAtLeastOne([feeRate,commissionRate,targetRate]))return fail("unreachable","无法保本：费率、佣金率与目标净利率之和已达或超过 100%");
-  var den=1-feeRate-commissionRate-targetRate;
-  if(!(den>0)||!Number.isFinite(den))return fail("unreachable","无法保本：净分母小于等于 0 或无效");
-  var x=K/den,grossDen=1-feeRate-commissionRate,okFn=function(price){return price*grossDen-K>=price*targetRate};
-  if(!Number.isFinite(x)||x>MAX_SAFE_PRICE||!Number.isSafeInteger(Math.round(x*100)))return fail("overflow","超出可计算范围：净分母过小或价格超过安全上限");
-  var v=ceilCentToMeet(x,okFn);
-  if(v===null||!Number.isFinite(v))return fail("overflow","超出可计算范围：无法得到有限安全门槛价");
-  return{ok:true,price:v,den:den}
+  var inputs=[K,feeRate,commissionRate,targetRate];
+  if(!inputs.every(function(n){return present(n)&&Number(n)>=0}))return{ok:false,price:null,code:"invalid_input",reason:"成本或费率参数无效"};
+  var fixed=decimalUnits(inputs),v=fixed.values,den=fixed.unit-v[1]-v[2]-v[3];
+  var result=minimumCentPrice(v[0],den);
+  if(result.ok)result.den=decimalNumber(den,fixed.places);
+  return result
 }
-function roundScore(x){var f=Math.pow(10,SCORE_PRECISION);return Math.round((Number(x)+Number.EPSILON)*f)/f}
+function minimumCentPrice(cost,den){
+  function fail(code,reason){return{ok:false,price:null,code:code,reason:reason}}
+  if(den<=0n)return fail("unreachable","无法保本：费率、佣金率与目标净利率之和已达或超过 100%");
+  // 求满足 分币价 × 净分母 ≥ 100 × K 的最小整数，整除时不额外进位。
+  var cents=(100n*cost+den-1n)/den;
+  if(cents>BigInt(MAX_SAFE_PRICE)*100n)return fail("overflow","超出可计算范围：净分母过小或价格超过安全上限");
+  return{ok:true,price:Number(cents)/100}
+}
+function roundScore(numerator,denominator){
+  var scale=10n**BigInt(SCORE_PRECISION),abs=numerator<0n?-numerator:numerator;
+  var rounded=(abs*scale+denominator/2n)/denominator;
+  return decimalNumber(numerator<0n?-rounded:rounded,SCORE_PRECISION)
+}
 function dateOnly(x){
   if(typeof x==="string"){
-    var s=x.trim();
-    if(/^\d{4}-\d{2}-\d{2}($|[T ])/.test(s)){
-      var part=s.slice(0,10),d=new Date(part+"T00:00:00Z");
-      if(Number.isNaN(d.getTime())||d.toISOString().slice(0,10)!==part)return "";
-      if(part===s)return part;
-      var dt=new Date(s);return Number.isNaN(dt.getTime())?"":dt.toISOString().slice(0,10)
-    }
-    return ""
+    // 无时区的业务日期保留自然日。只有明确带 Z 或偏移量的时间才换算为 UTC。
+    var match=/^(\d{4}-\d{2}-\d{2})(?:[T ]((?:[01]\d|2[0-3]):[0-5]\d(?::[0-5]\d(?:\.\d{1,3})?)?)(Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)?)?$/.exec(x);
+    if(!match)return "";
+    var part=match[1],d=new Date(part+"T00:00:00Z");
+    if(Number.isNaN(d.getTime())||d.toISOString().slice(0,10)!==part)return "";
+    if(!match[3])return part;
+    var dt=new Date(part+"T"+match[2]+match[3]);
+    return Number.isNaN(dt.getTime())?"":dt.toISOString().slice(0,10)
   }
   if(x instanceof Date||typeof x==="number"){var d2=new Date(x);return Number.isNaN(d2.getTime())?"":d2.toISOString().slice(0,10)}
   return ""
@@ -316,16 +330,22 @@ function calculateProfit(x){
   var rate=exchangeRate(m),shipping=shippingCost(x,m);
   if(rate==null||!present(x.purchasePrice)||x.purchasePrice<0||shipping==null)
     return{ok:false,errorCode:"invalid_cost",message:"采购价、重量和物流参数必须是有效非负数字"};
-  var p=Number(x.price),fee=Number(m.commissionRate),K=Number(x.purchasePrice)*rate+shipping,den=1-fee,net=p*den-K;
-  if(![K,net,net/p,K/den].every(finite))return{ok:false,errorCode:"invalid_cost",message:"金额超出计算范围"};
-  var targets={},targetReasons={},targetCodes={},beRes=computeFloorPrice(K,0,fee,0);
+  // 成本、净利与门槛价使用同一份定点金额。反向汇率保留原分母，避免先求倒数引入误差。
+  var fixed=decimalUnits([x.purchasePrice,m.exchangeRate,m.baseShipping,x.weightKg,m.perKgFee,x.price,m.commissionRate]);
+  var u=fixed.unit,[purchase,fx,base,kg,perKg,price,commission]=fixed.values;
+  var inverse=m.exchangeDirection==="LOCAL_TO_CNY",factor=inverse?fx:1n,scale=u*u*factor;
+  var cost=(inverse?purchase*u*u:purchase*fx)+(base*u+kg*perKg)*factor;
+  var proceeds=(u-commission)*u*factor,profit=price*(u-commission)*factor-cost;
+  var K=decimalRatio(cost,scale),net=decimalRatio(profit,scale),margin=decimalRatio(profit,price*u*factor);
+  if(![K,net,margin,K/(1-Number(m.commissionRate))].every(finite))return{ok:false,errorCode:"invalid_cost",message:"金额超出计算范围"};
+  var targets={},targetReasons={},targetCodes={},beRes=minimumCentPrice(cost,proceeds);
   [20,30,40].forEach(function(t){
-    var r=computeFloorPrice(K,0,fee,t/100);
+    var r=minimumCentPrice(100n*cost,100n*proceeds-BigInt(t)*scale);
     targets[t]=r.ok?r.price:null;targetReasons[t]=r.ok?"":r.reason;targetCodes[t]=r.ok?"":r.code
   });
-  return{ok:true,K:r2(K),netProfit:r2(net)+0,netMargin:net/p,breakEvenPrice:beRes.ok?beRes.price:null,
+  return{ok:true,K:r2(K),netProfit:r2(net)+0,netMargin:margin,breakEvenPrice:beRes.ok?beRes.price:null,
     breakEvenReason:beRes.ok?"":beRes.reason,breakEvenCode:beRes.ok?"":beRes.code,
-    targets:targets,targetReasons:targetReasons,targetCodes:targetCodes,negativeGrossMargin:net<0,effectiveExchangeRate:rate,currency:m.currency}
+    targets:targets,targetReasons:targetReasons,targetCodes:targetCodes,negativeGrossMargin:profit<0n,effectiveExchangeRate:rate,currency:m.currency}
 }
 function clamp(v,a,b){return Math.max(a,Math.min(b,v))}
 function normalizeDimensions(x){x=x||{};return{demand:present(x.demand)?clamp(Number(x.demand),0,100):null,competition:present(x.competitionCount)?r2(clamp(100-Number(x.competitionCount)/20*100,0,100)):null,logistics:present(x.logisticsCostRatio)?r2(clamp(100-Number(x.logisticsCostRatio)*100,0,100)):null}}
@@ -333,13 +353,8 @@ function weightedGrade(s){return!finite(s)?"":s>=WEIGHT.S?"S":s>=WEIGHT.A?"A":s>
 // 将三项数值的十进制小数位对齐再求和。避免误拒 33.3 + 33.4 + 33.3，也不放宽合计条件。
 function weightsTotal100(values){
   if(values.every(Number.isInteger))return values[0]+values[1]+values[2]===100;
-  var parts=values.map(function(n){
-    var exponent=String(n).split("e"),digits=exponent[0].split(".");
-    return{value:BigInt(digits.join("")),places:(digits[1]||"").length-Number(exponent[1]||0)}
-  });
-  var scale=Math.max.apply(null,parts.map(function(p){return p.places}));
-  var sum=parts.reduce(function(total,p){return total+p.value*10n**BigInt(scale-p.places)},0n);
-  return sum===100n*10n**BigInt(scale)
+  var fixed=decimalUnits(values),v=fixed.values;
+  return v[0]+v[1]+v[2]===100n*fixed.unit
 }
 function parseWeights(w){
   if(!record(w))return null;
@@ -354,7 +369,8 @@ function computeWeightedScore(d,w){
   if(!w)return{ok:false,errorCode:"invalid_weights",message:WEIGHT_ERROR};
   if(!present(d.demand)||!present(d.competition)||!present(d.logistics))
     return{ok:false,errorCode:"missing_dimension",message:"任一维度缺数据，无法出总分和等级"};
-  var s=Number(d.demand)*w.demand/100+Number(d.competition)*w.competition/100+Number(d.logistics)*w.logistics/100,score=roundScore(s);
+  var fixed=decimalUnits([d.demand,d.competition,d.logistics,w.demand,w.competition,w.logistics]),v=fixed.values;
+  var score=roundScore(v[0]*v[3]+v[1]*v[4]+v[2]*v[5],100n*fixed.unit*fixed.unit);
   return{ok:true,score:score,grade:weightedGrade(score),precision:SCORE_PRECISION}
 }
 function ruleGrade(s){return!finite(s)?"":s>=RULE.strong?"强烈推荐":s>=RULE.test?"可以测款":s>=RULE.cautious?"谨慎考虑":"直接放弃"}
@@ -367,7 +383,8 @@ function computeRuleScore(p,m,pr){
   a.push(!present(cc)?item("竞争商品数",10,0,"待补：需要竞争商品数",true):item("竞争商品数",10,cc<=5?10:cc<=15?6:cc<=30?3:0,"竞争商品数 "+cc+"，越少分越高",false));
   a.push(lr==null?item("物流成本占比",10,0,"待补：需要有效物流成本",true):item("物流成本占比",10,lr<=.15?10:lr<=.25?6:lr<=.35?3:0,"物流成本占售价 "+(lr*100).toFixed(1)+"%",false));
   a.push(!present(kg)?item("重量",10,0,"待补：需要重量 kg",true):item("重量",10,kg<=.5?10:kg<=1.5?6:kg<=3?3:0,"重量 "+kg+" kg，轻量优先",false));
-  var inside=m&&finite(Number(m.priceMin))&&finite(Number(m.priceMax))&&present(price)?price>=m.priceMin&&price<=m.priceMax:null;
+  var validBand=m&&present(m.priceMin)&&present(m.priceMax)&&Number(m.priceMin)>=0&&Number(m.priceMin)<=Number(m.priceMax);
+  var inside=validBand&&present(price)?Number(price)>=Number(m.priceMin)&&Number(price)<=Number(m.priceMax):null;
   a.push(inside==null?item("市场价格带",8,0,"待补：需要价格或市场区间",true):item("市场价格带",8,inside?8:0,"售价 "+price+"，区间 "+m.priceMin+"–"+m.priceMax+" "+m.currency,false));
   var risk=p.riskLevel;
   a.push(["low","medium","high"].indexOf(risk)<0?item("风险扣减",10,0,"待补：需要风险等级（低/中/高）",true):item("风险扣减",10,risk==="low"?10:risk==="medium"?5:-10,"风险等级 "+risk+"，高风险扣 10 分",false));
@@ -383,18 +400,19 @@ function csvSafeCell(x){
   return'"'+s.replace(/"/g,'""')+'"'
 }
 function toCsv(rows){return"\ufeff"+rows.map(function(r){return r.map(csvSafeCell).join(",")}).join("\r\n")}
-// 严格 CSV 状态机：未闭合引号、引号位置非法或列数不匹配的行拒绝进入 rows，并以物理起始行号写入 errors。
+// 异常 CSV 记录整段拒绝，错误标明覆盖的物理行范围。合法的带引号字段允许跨行。
 function parseCsv(text){
   var s=String(text==null?"":text);
   if(s.charCodeAt(0)===0xFEFF)s=s.slice(1);
-  s=s.replace(/\r\n/g,"\n");
+  s=s.replace(/\r\n?/g,"\n");
   var rows=[],lineNumbers=[],errors=[],row=[],cell="",q=false,fieldStart=true,closedQuote=false,touched=false,rowBad="",line=1,rowStartLine=1,expected=null;
+  function lineRange(end){return "第 "+rowStartLine+" 行"+(end>rowStartLine?"至第 "+end+" 行":"")}
   function emit(){
-    if(rowBad){errors.push("第 "+rowStartLine+" 行 CSV 格式错误："+rowBad);return}
+    if(rowBad){errors.push(lineRange(line)+" CSV 格式错误："+rowBad+"（已拒绝该记录覆盖的全部行）");return}
     if(!touched&&row.length===0&&cell==="")return;
     row.push(cell);
     if(expected===null){expected=row.length;rows.push(row);lineNumbers.push(rowStartLine);return}
-    if(row.length!==expected){errors.push("第 "+rowStartLine+" 行列数不匹配：期望 "+expected+" 列，实际 "+row.length+" 列（已跳过该行）");return}
+    if(row.length!==expected){errors.push(lineRange(line)+"列数不匹配：期望 "+expected+" 列，实际 "+row.length+" 列（已拒绝该记录）");return}
     rows.push(row);lineNumbers.push(rowStartLine)
   }
   for(var i=0;i<s.length;i++){
@@ -415,7 +433,7 @@ function parseCsv(text){
     if(closedQuote){if(!/[ \t\r]/.test(ch))rowBad=rowBad||"闭合引号后存在多余字符";continue}
     cell+=ch;fieldStart=false;touched=true
   }
-  if(q){errors.push("第 "+rowStartLine+" 行 CSV 引号未闭合（该行及其后至文件尾内容已拒绝，未合并为一条记录）")}
+  if(q){errors.push(lineRange(s.endsWith("\n")?line-1:line)+" CSV 引号未闭合（已拒绝从起始行至文件尾的全部内容）")}
   else if(touched||cell!==""||row.length){emit()}
   return{rows:rows,lineNumbers:lineNumbers,errors:errors,expectedColumns:expected||0}
 }
@@ -438,7 +456,7 @@ function competitorErrors(x){
   if(!present(x.weightKg)||x.weightKg<=0||x.weightKg>500)bad.push("重量kg");
   return bad
 }
-function parseCompetitorImport(text,format){
+function parseCompetitorImport(text,format,forMatrix){
   var entries=[],errors=[],valid=[];
   try{
     if(format==="json"){
@@ -449,6 +467,10 @@ function parseCompetitorImport(text,format){
       var parsed=parseCsv(text);
       if(!parsed.rows.length)return{rows:[],errors:parsed.errors.length?parsed.errors:["CSV 为空"]};
       var map=headerMap(parsed.rows[0]),missing=FIELDS.filter(function(k){return k!=="notes"&&map[k]==null});
+      if(forMatrix){
+        var currencyIndex=parsed.rows[0].findIndex(function(h){return /^(currency|币种)$/i.test(h.trim())});
+        if(currencyIndex>=0)map.currency=currencyIndex
+      }
       errors=parsed.errors.slice();
       if(missing.length)return{rows:[],errors:["缺少表头："+missing.join("、")].concat(errors)};
       for(var i=1;i<parsed.rows.length;i++){
@@ -467,6 +489,8 @@ function parseCompetitorImport(text,format){
     var bad=competitorErrors(x);
     if(bad.length){errors.push(prefix+bad.join("、"));return}
     var o=normComp(x,"imported");
+    // 矩阵单独读取可选币种，竞品库的备份字段保持不变。
+    if(forMatrix&&x.currency!=null)o.currency=x.currency;
     o.captureTime=dateOnly(o.captureTime);
     valid.push(o)
   });
@@ -567,9 +591,27 @@ function htmlReport(d){
 function ensureTodaySnapshot(s,src,when){var b=s.sources[src],d=day(when),changed=false;if(!b||!b.products.length)return false;b.products.forEach(function(p){var old=b.snapshots.find(function(x){return x.productId===p.id&&dateOnly(x.date)===d}),z={date:d,productId:p.id,price:p.price,sales:p.sales30,rating:p.rating,source:src};if(old)Object.assign(old,z);else{b.snapshots.push(z);changed=true}});return changed}
 // ===================== v3.2 纯函数核 =====================
 // 五维穿透卡：① 竞争集中度（Top10 份额估算）。销售额以销量近似：前 10 销量 ÷ 总销量。
-// 口径：同市场有效竞品不足 10 条、任意一条缺销量、或总销量 ≤ 0 时返回 share=null（界面显示“—”），绝不补 0。
-function top10Concentration(rows){
-  rows=Array.isArray(rows)?rows:[];
+function marketKey(value){return String(value==null?"":value).trim().toLowerCase()}
+// 统计截止日为样本中最新采集日。保留历史存储键，同日重复采集时以后录入者为准。
+function top10Concentration(rows,marketId){
+  var latest=new Map(),asOf=null,scope=marketKey(marketId);
+  (Array.isArray(rows)?rows:[]).forEach(function(c){
+    if(!c||c.productId==null)return;
+    var market=marketKey(c.market),id=String(c.productId).trim();
+    if(!market||!id||(marketId!=null&&market!==scope))return;
+    var date=dateOnly(c.captureTime);
+    if(!date||date!==c.captureTime)return;
+    var key=JSON.stringify([market,id]),previous=latest.get(key);
+    if(!previous||date>=previous.captureTime)latest.set(key,c);
+    if(!asOf||date>asOf)asOf=date
+  });
+  var sample=Array.from(latest.values()),result=concentrationFromLatest(sample);
+  result.asOf=asOf;
+  result.prices=priceQuantiles(sample.map(function(c){return c.price}));
+  return result
+}
+function sampleLabel(conc){return "独立竞品 "+conc.count+" 个 · 统计日期 "+(conc.asOf||"—")}
+function concentrationFromLatest(rows){
   if(!rows.length)return{ok:false,share:null,sharePct:null,top10Sum:null,total:null,count:0,message:"暂无同市场竞品记录，无法估算 Top10 份额"};
   var sales=[];
   for(var i=0;i<rows.length;i++){
@@ -577,7 +619,7 @@ function top10Concentration(rows){
     if(!present(x)||!finite(Number(x))||Number(x)<0)return{ok:false,share:null,sharePct:null,top10Sum:null,total:null,count:rows.length,missingRow:i+1,message:"第 "+(i+1)+" 条竞品缺少有效销量，按口径不补 0，结果显示 —"};
     sales.push(Number(x))
   }
-  if(rows.length<10)return{ok:false,share:null,sharePct:null,top10Sum:null,total:null,count:rows.length,message:"有效竞品仅 "+rows.length+" 条，不足 10 条不估算 Top10 份额"};
+  if(rows.length<10)return{ok:false,share:null,sharePct:null,top10Sum:null,total:null,count:rows.length,message:"独立竞品不足 10 个，不估算 Top10 份额"};
   var total=sales.reduce(function(a,b){return a+b},0);
   if(!(total>0))return{ok:false,share:null,sharePct:null,top10Sum:null,total:0,count:rows.length,message:"总销量为 0，份额无定义"};
   var top10Sum=sales.slice().sort(function(a,b){return b-a}).slice(0,10).reduce(function(a,b){return a+b},0),share=top10Sum/total;
@@ -708,7 +750,7 @@ function matrixNormalize(better,v,valid){
 }
 function matrixRadar(competitors,metrics){
   if(!competitors.length||!metrics.length)return"";
-  var cx=160,cy=150,R=100,n=metrics.length,parts=[];
+  var cx=160,cy=150,R=100,n=metrics.length,parts=[],pending=[];
   [0.33,0.66,1].forEach(function(f){parts.push('<circle cx="'+cx+'" cy="'+cy+'" r="'+(R*f).toFixed(1)+'" fill="none" stroke="#e6ecf4"></circle>')});
   for(var i=0;i<n;i++){
     var a=-Math.PI/2+i*2*Math.PI/n,x=cx+Math.cos(a)*R,y=cy+Math.sin(a)*R,lx=cx+Math.cos(a)*(R+26),ly=cy+Math.sin(a)*(R+26);
@@ -716,19 +758,36 @@ function matrixRadar(competitors,metrics){
     parts.push('<text x="'+lx.toFixed(1)+'" y="'+ly.toFixed(1)+'" font-size="10" text-anchor="middle" fill="#7a889d">'+esc(metrics[i].label)+'</text>')
   }
   competitors.forEach(function(c,ci){
-    var pts=metrics.map(function(m,j){var s=m.scores[ci],v=finite(s)?s:0,a=-Math.PI/2+j*2*Math.PI/n;return(cx+Math.cos(a)*R*v/100).toFixed(1)+","+(cy+Math.sin(a)*R*v/100).toFixed(1)});
+    var missing=metrics.filter(function(m){return !finite(m.scores[ci])}).map(function(m){return m.label});
+    if(missing.length){pending.push(esc(c.name)+" 待补「"+esc(missing.join("、"))+"」");return}
+    var pts=metrics.map(function(m,j){var v=m.scores[ci],a=-Math.PI/2+j*2*Math.PI/n;return(cx+Math.cos(a)*R*v/100).toFixed(1)+","+(cy+Math.sin(a)*R*v/100).toFixed(1)});
     parts.push('<polygon points="'+pts.join(" ")+'" fill="'+MATRIX_COLORS[ci%5]+'22" stroke="'+MATRIX_COLORS[ci%5]+'" stroke-width="2"><title>'+esc(c.name)+'</title></polygon>')
   });
-  return '<svg viewBox="0 0 320 310" role="img" aria-label="竞品八维雷达图">'+parts.join("")+'</svg>'
+  var chart=pending.length===competitors.length?"":'<svg viewBox="0 0 320 310" role="img" aria-label="竞品八维雷达图">'+parts.join("")+'</svg>';
+  return chart+(pending.length?'<div class="notice warn">以下竞品缺少指标，暂不绘制雷达图。<br>'+pending.join("<br>")+'</div>':"")
 }
-function scoreMatrix(input){
+function scoreMatrix(input,markets){
   var all=Array.isArray(input)?input:[],truncated=Math.max(0,all.length-5);
+  function reject(message){return{ok:false,count:0,truncated:truncated,competitors:[],metrics:[],radar:"",message:message}}
+  if(!all.length)return reject("至少填写 1 个竞品");
+  // 整批校验后才取前五条。纯手填的旧矩阵可以整体不指定市场，不能和已知市场混用。
+  var market=marketKey(all[0]&&all[0].market),currency="";
+  var config=(Array.isArray(markets)?markets:MARKETS).find(function(m){return marketKey(m.id)===market});
+  var expected=config?config.currency.trim().toUpperCase():"";
+  for(var i=0;i<all.length;i++){
+    var row=all[i]||{};
+    if(marketKey(row.market)!==market)return reject("仅支持同一市场的竞品，请按市场拆分后导入");
+    if(row.currency!=null&&typeof row.currency!=="string")return reject("币种必须为文本");
+    var unit=(row.currency||"").trim().toUpperCase()||expected;
+    if(unit.length>8||(expected&&unit!==expected)||(i&&unit!==currency))return reject("仅支持同一币种，请核对市场配置和导入币种");
+    currency=unit
+  }
+  if(market&&!currency)return reject("无法确定市场币种，请配置市场或补充 currency 字段");
   var rows=all.slice(0,5).map(function(r,i){
     r=r||{};
     function num(v){return present(v)&&finite(Number(v))?Number(v):null}
-    return{name:String(r.name||r.title||r.productId||("竞品"+(i+1))).slice(0,60),price:num(r.price),sales:num(r.sales),rating:num(r.rating),ratingCount:num(r.ratingCount),weightKg:num(r.weightKg)}
+    return{name:String(r.name||r.title||r.productId||("竞品"+(i+1))).slice(0,60),market:market,currency:currency,price:num(r.price),sales:num(r.sales),rating:num(r.rating),ratingCount:num(r.ratingCount),weightKg:num(r.weightKg)}
   });
-  if(!rows.length)return{ok:false,count:0,truncated:truncated,competitors:[],metrics:[],radar:"",message:"至少填写 1 个竞品"};
   var pq=priceQuantiles(rows.map(function(r){return r.price})),ctx={median:pq.ok?pq.p50:null};
   var metrics=MATRIX_METRICS.map(function(def){
     var raw=rows.map(function(r){return matrixRaw(def,r,ctx)}),valid=raw.filter(finite),winners=[];
@@ -805,11 +864,14 @@ function fitParts(parts,sep,limit){
 function optimizeTitle(raw,platformKey){
   var key=TITLE_PLATFORMS[platformKey]?platformKey:"xiaohongshu",P=TITLE_PLATFORMS[key],text=String(raw==null?"":raw).replace(/\s+/g," ").trim();
   if(!text)return{ok:false,platform:P,error:"请输入原始标题",original:null,keywords:[],blocked:[],candidates:[]};
-  var original=checkTitle(text,key),banned=bannedWords(key),keywords=[],blocked=[];
-  extractKeywords(text).forEach(function(w){
-    var hit=banned.filter(function(b){return w.indexOf(b.toLowerCase())>=0});
-    if(hit.length)blocked.push({word:w,banned:hit});else keywords.push(w)
+  var original=checkTitle(text,key),lower=text.toLowerCase(),clean=lower.split("");
+  // 始终在原文上定位，重叠词和重复出现的词都覆盖，空格隔开两侧的有效词。
+  var blocked=original.banned.map(function(word){
+    var term=word.toLowerCase();
+    for(var pos=lower.indexOf(term);pos!==-1;pos=lower.indexOf(term,pos+1))clean.fill(" ",pos,pos+term.length);
+    return{word:word,banned:[word]}
   });
+  var keywords=extractKeywords(clean.join(""));
   var base={ok:false,platform:P,original:original,keywords:keywords,blocked:blocked,candidates:[],error:""};
   if(!keywords.length){base.error="未能提取有效关键词（可能全部命中禁用词或标题过短），请补充具体商品词";return base}
   var longest=keywords.slice().sort(function(a,b){return Array.from(b).length-Array.from(a).length})[0];
@@ -830,20 +892,19 @@ function estimateAds(input){
   function val(k){return present(input[k])?Number(input[k]):null}
   var ctr=val("ctr"),cvr=val("cvr"),price=val("price"),margin=val("grossMargin"),cpc=val("cpc");
   if(ctr===null||cvr===null||!finite(ctr)||!finite(cvr))return err("invalid_input","CTR 和 CVR 必须是有效数字");
-  if(ctr<=0||cvr<=0)return err("zero_funnel","CTR × CVR ≤ 0（分母不能为 0），无法估算每单广告费与净利");
+  if(ctr<=0||cvr<=0)return err("zero_funnel","点击率 CTR 和点击后购买转化率 CVR 均须大于 0");
   if(ctr>1||cvr>1)return err("invalid_range","CTR 和 CVR 需为不超过 100% 的比例");
   if(price===null||!finite(price)||price<=0)return err("invalid_price","客单价必须大于 0");
   if(margin===null||!finite(margin))return err("invalid_margin","毛利率必须是有效数字");
   if(margin<=0)return err("invalid_margin","毛利率必须大于 0，否则保本 ROAS 的分母 ≤ 0，无有限解");
   if(margin>1)return err("invalid_margin","毛利率不能超过 100%");
   if(cpc===null||!finite(cpc)||cpc<=0)return err("invalid_cpc","单次点击成本 CPC 必须大于 0");
-  var funnel=ctr*cvr,adCost=cpc/funnel,gross=price*margin,net=gross-adCost,roasBE=1/margin,roas=price/adCost,acos=adCost/price,cpcBE=price*margin*funnel;
-  var out={ok:true,funnel:r2(funnel*100000)/100000,clickPerOrder:r2(1/funnel),breakEvenRoas:r2(roasBE),breakEvenAcos:r2(margin*100),breakEvenAcosRatio:margin,
+  var funnel=ctr*cvr,adCost=cpc/cvr,gross=price*margin,net=gross-adCost,roasBE=1/margin,roas=price/adCost,acos=adCost/price,cpcBE=gross*cvr;
+  var out={ok:true,funnel:funnel,clickPerOrder:r2(1/cvr),breakEvenRoas:r2(roasBE),breakEvenAcos:r2(margin*100),breakEvenAcosRatio:margin,
     adCostPerOrder:r2(adCost),grossPerOrder:r2(gross),netPerOrder:r2(net),actualRoas:r2(roas),actualAcos:r2(acos*100),breakEvenCpc:r2(cpcBE),profitable:net>=0,
-    message:net>=0?"当前参数下每单广告净利为正，可放量后持续观察实际 ROAS 是否高于保本线":"当前参数下每单广告净利为负，需降低 CPC、提升转化率或客单价"};
-  var keys=["breakEvenRoas","adCostPerOrder","grossPerOrder","netPerOrder","actualRoas","actualAcos","breakEvenCpc"];
+    message:net===0?"当前参数下每单广告净利为零，恰好保本":net>0?"当前参数下每单广告净利为正，可放量后持续观察实际 ROAS 是否高于保本线":"当前参数下每单广告净利为负，需降低 CPC、提升转化率或客单价"};
+  var keys=["clickPerOrder","breakEvenRoas","adCostPerOrder","grossPerOrder","netPerOrder","actualRoas","actualAcos","breakEvenCpc"];
   if(!keys.every(function(k){return finite(out[k])}))return err("out_of_range","参数超出可计算范围，请缩小输入数值");
-  out.message=net>=0?"当前参数下每单广告净利为正，可放量后持续观察实际 ROAS 是否高于保本线":"当前参数下每单广告净利为负，需降低 CPC、提升转化率或客单价";
   return out
 }
 // ⑧ 货源比价表：落地成本 = 供货价 + 头程运费/件（CNY，不含关税与平台佣金）。
@@ -862,11 +923,19 @@ function compareSuppliers(rows){
     if(days===null||days<0||!Number.isInteger(days))errs.push("账期天数需为非负整数");
     var item={index:i,supplier:name||"（未填）",supplyPrice:sp,freightPerUnit:fr,moq:moq,paymentDays:days,valid:errs.length===0,error:errs.join("、"),
       landedCost:null,rank:null,firstBatch:null,diffFromBest:null};
-    if(item.valid){item.landedCost=r2(sp+fr);item.firstBatch=r2(sp*moq);valid.push(item)}
+    if(item.valid)valid.push(item);
     out.push(item)
   });
-  valid.sort(function(a,b){return a.landedCost-b.landedCost||a.paymentDays-b.paymentDays||a.index-b.index});
-  valid.forEach(function(it,i){it.rank=i+1;it.diffFromBest=r2(it.landedCost-valid[0].landedCost)});
+  // 保留小于一分的报价差异。相同十进制成本才按账期、输入顺序决定名次。
+  var fixed=decimalUnits(valid.flatMap(function(it){return[it.supplyPrice,it.freightPerUnit]})),costs=[];
+  valid.forEach(function(it,i){
+    var sp=fixed.values[2*i];
+    costs[it.index]=sp+fixed.values[2*i+1];
+    it.landedCost=decimalNumber(costs[it.index],fixed.places);
+    it.firstBatch=decimalNumber(sp*BigInt(it.moq),fixed.places)
+  });
+  valid.sort(function(a,b){return Number(costs[a.index]-costs[b.index])||a.paymentDays-b.paymentDays||a.index-b.index});
+  valid.forEach(function(it,i){it.rank=i+1;it.diffFromBest=decimalNumber(costs[it.index]-costs[valid[0].index],fixed.places)});
   return{ok:valid.length>0,rows:out,ranking:valid,count:rows.length,validCount:valid.length,best:valid[0]||null,
     message:valid.length?"":"至少需要一行有效报价（供应商、供货价、起订量、头程运费/件、账期天数）"}
 }
@@ -937,11 +1006,12 @@ function inferCategory(name){
 // ⑩ 选品报告导出：自包含可打印 HTML + 防公式注入 CSV，含口径说明、数据来源标注与免责声明。
 var REPORT_DISCLAIMER="本报告由本地规则与演示 / 导入数据自动生成，仅用于经营测算参考：不承诺爆款或任何销量、利润结果，不构成投资建议，也不构成法律意见或平台合规承诺。认证、侵权与物流限制提示为通用规则摘要，请以目的国法规及平台最新规则为准。";
 var REPORT_METHODS=[
-  "竞争集中度（Top10 份额估算）= 前 10 名竞品销售额 ÷ 全部竞品销售额；当前数据无销售额字段，以销量近似。同市场有效竞品不足 10 条、任意一条缺销量或总销量为 0 时显示“—”，不补 0。",
+  "集中度与价格分位数以同市场最新采集日为统计日期，按市场和商品 ID 各取最新一条记录，同日取最后录入的一条。",
+  "竞争集中度（Top10 份额估算）= 前 10 名竞品销量 ÷ 全部独立竞品销量，以销量近似销售额。同市场独立竞品不足 10 个、任一缺销量或总销量为 0 时显示“—”，不补 0。",
   "价格带分布采用分位数 P25 / P50 / P75（R-7 线性插值），仅统计同市场且大于 0 的有效竞品价格。",
   "差评痛点按内置词表“长词优先、不重叠”匹配归类，按命中词频排序取 Top5；词表为通用经验词，未命中时显示“—”。",
   "利润敏感度：采购价按 −20% / −10% / 0 / +10% / +20% 变动，其余参数不变；K = 采购价 × 有效汇率 + 基础物流费 + 重量 × 每 kg 费用；净利率 = 净利 ÷ 售价。",
-  "广告估算：保本 ROAS = 1 ÷ 毛利率；保本 ACOS = 毛利率；每单广告费 = CPC ÷（CTR × CVR）；每单净利 = 客单价 × 毛利率 − 每单广告费。",
+  "广告估算：CVR 为点击后的购买转化率。曝光转化率 = CTR × CVR；每单点击次数 = 1 ÷ CVR；每单广告费 = CPC ÷ CVR；保本 CPC = 客单价 × 毛利率 × CVR；保本 ROAS = 1 ÷ 毛利率；保本 ACOS = 毛利率；每单净利 = 客单价 × 毛利率 − 每单广告费。",
   "货源落地成本 = 供货价 + 头程运费/件（CNY），不含关税、平台佣金与汇兑损益；按落地成本升序排名，并列时账期短者优先。",
   "规则评分满分 90，加权评分权重合计 100%；不可达的目标价显示“—”。"
 ];
@@ -950,28 +1020,27 @@ function buildSelectionReport(d){
   var src=d.source||"未标注",when=d.generatedAt||iso(),markets=d.markets||MARKETS,weights=d.weights||DEFAULT_WEIGHTS,comps=d.competitors||[],products=(d.products||[]).slice(0,20);
   var q=reportRows(products,comps,markets,src,weights);
   var csvRows=[["选品穿透报告"],["数据来源",src],["生成时间",when],["口径说明",REPORT_METHODS.join(" ")],["免责声明",REPORT_DISCLAIMER],[],
-    ["商品ID","商品名","市场","需求信号","Top10份额估算","价格P25","价格P50","价格P75","净利率-20%","净利率0%","净利率+20%","合规类目","差评痛点Top5"],[]];
+    ["商品ID","商品名","市场","需求信号","Top10份额估算","价格P25","价格P50","价格P75","净利率-20%","净利率0%","净利率+20%","合规类目","差评痛点Top5","独立竞品数","统计日期"],[]];
   var cards="";
   products.forEach(function(p,idx){
     var m=(markets||[]).find(function(x){return x.id===p.marketId});
-    var same=comps.filter(function(c){return String(c.market||"").trim().toLowerCase()===String(p.marketId||"").trim().toLowerCase()});
-    var conc=top10Concentration(same),pq=priceQuantiles(same.map(function(c){return c.price})),pain=analyzePainPoints(d.reviewText||"");
+    var conc=top10Concentration(comps,p.marketId||""),pq=conc.prices,pain=analyzePainPoints(d.reviewText||"");
     var sens=profitSensitivity({price:p.price,purchasePrice:p.purchasePrice,weightKg:p.weightKg,market:m});
     var catKey=d.categoryKey&&COMPLIANCE_RULES.some(function(r){return r.key===d.categoryKey})?d.categoryKey:inferCategory(p.name),tags=complianceTags(catKey);
     var row=q.rows[idx+1],hs=q.headers;
     function cell(name){return row[hs.indexOf(name)]}
     var demand=present(p.demandScore)?fmtNum(p.demandScore)+" / 100（"+(Number(p.demandScore)>=80?"强需求":Number(p.demandScore)>=60?"中等需求":Number(p.demandScore)>=40?"偏弱":"弱需求")+"）":"—（未填写需求热度）";
-    var concText=conc.ok?conc.sharePct+"%（前 10 销量 "+conc.top10Sum+" ÷ 总销量 "+conc.total+"，同市场竞品 "+conc.count+" 条）· "+conc.level:"—（"+conc.message+"）";
+    var concText=conc.ok?conc.sharePct+"%（前 10 销量 "+conc.top10Sum+" ÷ 总销量 "+conc.total+"）· "+conc.level:"—（"+conc.message+"）";
     var pqText=pq.ok?"P25 "+pq.p25+" · P50 "+pq.p50+" · P75 "+pq.p75+"（有效价 "+pq.count+" 条，区间 "+pq.min+"–"+pq.max+"）":"—（"+pq.message+"）";
     var painText=pain.top.length?pain.top.map(function(t){return t.label+" "+t.count+" 次"}).join("；")+"（命中 "+pain.matchedReviews+" / "+pain.reviewCount+" 条差评）":"—（"+(pain.reviewCount?pain.message:"未提供差评文本")+"）";
     var sensText=sens.ok?sens.points.map(function(x){return(x.change>0?"+":"")+x.change+"% → "+(x.netMarginPct==null?"—":x.netMarginPct+"%")}).join("；"):"—（"+sens.message+"）";
     var sensCells=sens.points.length?[sens.points[0],sens.points[2],sens.points[4]].map(function(x){return x&&x.ok?x.netMarginPct+"%":"—"}):["—","—","—"];
-    csvRows.push([p.id,p.name,m?m.name:"",demand,concText,pq.ok?pq.p25:"—",pq.ok?pq.p50:"—",pq.ok?pq.p75:"—",sensCells[0],sensCells[1],sensCells[2],tags.label,painText]);
+    csvRows.push([p.id,p.name,m?m.name:"",demand,concText,pq.ok?pq.p25:"—",pq.ok?pq.p50:"—",pq.ok?pq.p75:"—",sensCells[0],sensCells[1],sensCells[2],tags.label,painText,conc.count,conc.asOf||"—"]);
     if(idx===products.length-1){csvRows.push([]);csvRows.push(q.headers);q.rows.slice(1).forEach(function(r){csvRows.push(r)})}
     cards+='<article><h2>'+esc(p.name)+' <small>'+esc(p.id)+'　'+(m?esc(m.name)+"（"+esc(m.currency)+"）":"缺市场配置")+'</small></h2>'+
       '<table><tbody>'+
       '<tr><th>需求信号</th><td>'+esc(demand)+'</td></tr>'+
-      '<tr><th>竞争集中度（Top10 份额估算）</th><td>'+esc(concText)+'</td></tr>'+
+      '<tr><th>竞争集中度（Top10 份额估算）</th><td>'+esc(concText)+'<br>'+esc(sampleLabel(conc))+'</td></tr>'+
       '<tr><th>价格带分布</th><td>'+esc(pqText)+'</td></tr>'+
       '<tr><th>差评痛点 Top5</th><td>'+esc(painText)+'</td></tr>'+
       '<tr><th>利润敏感度（采购价 ±20%）</th><td>'+esc(sensText)+'</td></tr>'+
@@ -1178,9 +1247,11 @@ $("#addProduct").onclick=function(){showProduct()};$("#addMarket").onclick=funct
   var f=this.files[0];if(!f)return;
   var rr=new FileReader();
   rr.onload=function(){
+    var previousSource=state.activeSource;
     var z=importCompetitors(state,String(rr.result),f.name.toLowerCase().endsWith(".json")?"json":"csv");
     $("#importMsg").innerHTML=z.errors.length?'<div class="notice warn">'+z.errors.map(esc).join("<br>")+"</div>":"";
     if(z.rows.length){
+      if(previousSource!==state.activeSource)pnSelected=null;
       $("#competitorSearch").value="";
       save();renderAll();
       if(z.errors.length)$("#importMsg").innerHTML='<div class="notice warn"><b>部分导入：</b>成功导入 '+z.rows.length+' 条有效记录，明确跳过 '+z.errors.length+' 条异常记录（未闭合引号或错列行不会合并入库）。</div><div class="notice warn">'+z.errors.slice(0,20).map(esc).join("<br>")+'</div>';
@@ -1196,6 +1267,7 @@ $("#stateFile").onchange=function(){
   rr.onload=function(){
     var result=restoreState(String(rr.result),state,session.storage,Date.now());
     if(!result.ok){toast(result.message);return}
+    if(state.activeSource!==result.state.activeSource)pnSelected=null;
     state=session.state=result.state;
     $("#scoreProduct").value="";$("#trendProduct").value="";
     renderAll();toast("状态已恢复，可下载恢复前备份")
@@ -1252,14 +1324,18 @@ function setPenetrateInput(toolsState,sourceId,productId,patch){
 }
 function switchPenetrateContext(toolsState,sourceId,products,requestedProductId){
   var p=ensurePenetrateStore(toolsState),ps=Array.isArray(products)?products:[];
-  function valid(id){return !!id&&ps.some(function(x){return x&&x.id===id})}
-  var id=valid(requestedProductId)?requestedProductId:valid(p.bySource[sourceId])?p.bySource[sourceId]:ps[0]&&ps[0].id||null;
-  p.bySource[sourceId]=id;p.productId=id;
+  // 仅首次进入该来源时预选。失效后保存空选择，重绘和重新打开都要等用户重选。
+  var requested=requestedProductId==null?p.bySource[sourceId]:requestedProductId;
+  if(requested==null&&ps.length)requested=ps[0].id;
+  var id=requested&&ps.some(function(x){return x&&x.id===requested})?requested:null;
+  if(requested!=null)p.bySource[sourceId]=id||"";
+  p.productId=id;
   var input=getPenetrateInput(toolsState,sourceId,id);
   return{sourceId:sourceId,productId:id,key:penetrateScopeKey(sourceId,id),reviewText:input.reviewText,category:input.category}
 }
 function buildScopedSelectionReport(opts){
-  opts=opts||{};var list=Array.isArray(opts.products)?opts.products:[],p=list.find(function(z){return z.id===opts.productId})||list[0];
+  opts=opts||{};if(!opts.productId)return null;
+  var list=Array.isArray(opts.products)?opts.products:[],p=list.find(function(z){return z&&z.id===opts.productId});
   if(!p)return null;
   var input=getPenetrateInput(opts.tools,opts.sourceId,p.id);
   return buildSelectionReport({source:opts.source,generatedAt:opts.generatedAt||iso(),products:[p],markets:opts.markets,weights:opts.weights,competitors:opts.competitors||[],reviewText:input.reviewText,categoryKey:input.category})
@@ -1309,7 +1385,8 @@ function migrateToolsObject(t,context){
   if(!record(t))return d;
   d.penetrate=migrateLegacyPenetrate(t.penetrate,context);
   if(record(t.matrix)&&Array.isArray(t.matrix.rows))d.matrix.rows=t.matrix.rows.filter(record).slice(0,5).map(function(r){
-    return{name:String(r.name||"").slice(0,60),price:r.price==null?"":r.price,sales:r.sales==null?"":r.sales,rating:r.rating==null?"":r.rating,ratingCount:r.ratingCount==null?"":r.ratingCount,weightKg:r.weightKg==null?"":r.weightKg}
+    return{name:String(r.name||"").slice(0,60),market:marketKey(r.market),currency:String(r.currency||"").trim().toUpperCase(),
+      price:r.price==null?"":r.price,sales:r.sales==null?"":r.sales,rating:r.rating==null?"":r.rating,ratingCount:r.ratingCount==null?"":r.ratingCount,weightKg:r.weightKg==null?"":r.weightKg}
   });
   if(record(t.title)){d.title.platform=t.title.platform==="wechat"?"wechat":"xiaohongshu";d.title.text=String(t.title.text||"").slice(0,200)}
   if(record(t.ads))["ctr","cvr","price","margin","cpc"].forEach(function(k){if(t.ads[k]!=null)d.ads[k]=String(t.ads[k]).slice(0,20)});
@@ -1388,7 +1465,7 @@ var V32_VIEWS=`
   </div>
   <div class="card box" style="margin-top:14px">
     <div class="title"><h2>从竞品 CSV / JSON 导入填充</h2><span class="pill">复用竞品文件校验</span></div>
-    <p class="muted">字段与「竞品数据」导入一致：market, store, productId, title, price, sales, rating, ratingCount, weightKg, source, captureTime, notes。逐行校验，通过的前 5 条填入上表，不写入状态库。</p>
+    <p class="muted">字段与「竞品数据」导入一致，可另提供 currency（币种）。同一批只能比较同一市场、同一币种的竞品，不换算汇率。未填币种时使用市场配置。混合数据整批拒绝，校验通过后取前 5 条填入上表。</p>
     <textarea class="v32-textarea" id="mxImportText" aria-label="导入竞品数据" placeholder="粘贴 CSV（含表头）或 JSON 数组"></textarea>
     <div class="actions" style="margin-top:8px"><button class="btn small primary" id="mxImportBtn">解析并填充</button><button class="btn small ghost" id="mxImportDemo">填入示例 CSV（演示数据）</button></div>
     <div id="mxImportMsg"></div>
@@ -1401,7 +1478,7 @@ var V32_VIEWS=`
     <div class="v32-small">指标方向：价格优势（越低越好）、销量热度、评分口碑、评价体量、轻量便携（越轻越好）、销售额估算（价格 × 销量）、留评活跃（评分数 ÷ 销量）、价格带贴合（越接近同组中位价得分越高）。</div></div>
 </section>
 <section class="view" id="view-titleopt">
-  <div class="head"><div><h1>标题 / 关键词优化器</h1><p>分词去重 → 平台字数校验与截断 → 禁用词检查 → 生成 3 版候选并统计覆盖关键词数。内置词表规则计算，不调用大模型、不联网。</p></div></div>
+  <div class="head"><div><h1>标题 / 关键词优化器</h1><p>校验原始标题字数 → 剔除完整禁用词 → 分词去重 → 按平台字数上限生成 3 版候选并统计关键词覆盖率。使用本地词表，离线计算。</p></div></div>
   <div class="card box">
     <div class="toolbar"><select class="select" id="toPlatform" aria-label="平台"><option value="xiaohongshu">小红书（≤20 字）</option><option value="wechat">公众号（≤64 字）</option></select>
       <input class="search" id="toInput" aria-label="原始标题" placeholder="输入原始标题" style="flex:1;min-width:200px"><button class="btn primary" id="toRun">生成候选</button><button class="btn ghost" id="toDemo">填入演示标题（演示数据）</button></div>
@@ -1414,7 +1491,7 @@ var V32_VIEWS=`
     <div class="toolbar"><span class="pill">当前参数为本机工具状态 · 初始值为演示示例</span></div>
     <div class="formgrid">
       <label>CTR 点击率 %<input id="adCtr" type="number" step="any" min="0" value="2"></label>
-      <label>CVR 转化率 %<input id="adCvr" type="number" step="any" min="0" value="5"></label>
+      <label>CVR 点击后购买转化率 %<input id="adCvr" type="number" step="any" min="0" value="5"></label>
       <label>客单价（市场币）<input id="adPrice" type="number" step="any" min="0" value="100"></label>
       <label>毛利率 %<input id="adMargin" type="number" step="any" min="0" value="40"></label>
       <label>单次点击成本 CPC<input id="adCpc" type="number" step="any" min="0" value="0.4"></label>
@@ -1422,7 +1499,7 @@ var V32_VIEWS=`
     <div id="adResult" style="margin-top:14px"></div>
   </div>
   <div class="card box" style="margin-top:14px"><h2>公式口径</h2>
-    <p class="muted">CTR、CVR、毛利率按百分数输入。保本 ROAS = 1 ÷ 毛利率；保本 ACOS = 毛利率；每单广告费 = CPC ÷（CTR × CVR）；每单毛利 = 客单价 × 毛利率；每单净利 = 每单毛利 − 每单广告费；实际 ROAS = 客单价 ÷ 每单广告费；实际 ACOS = 每单广告费 ÷ 客单价；保本 CPC = 客单价 × 毛利率 × CTR × CVR。CTR × CVR ≤ 0 或毛利率 ≤ 0 等分母边界一律给出中文错误提示，不输出 NaN。</p></div>
+    <p class="muted">CTR、CVR、毛利率按百分数输入。曝光转化率 = CTR × CVR。每单点击次数 = 1 ÷ CVR，每单广告费 = CPC ÷ CVR。每单毛利 = 客单价 × 毛利率，每单净利 = 每单毛利 − 每单广告费。实际 ROAS = 客单价 ÷ 每单广告费，实际 ACOS = 每单广告费 ÷ 客单价。保本 ROAS = 1 ÷ 毛利率，保本 ACOS = 毛利率，保本 CPC = 客单价 × 毛利率 × CVR。</p></div>
 </section>
 <section class="view" id="view-sourcing">
   <div class="head"><div><h1>货源比价表</h1><p>落地成本 = 供货价 + 头程运费/件（CNY，不含关税与平台佣金）；按落地成本升序排名，并列时账期短者优先。</p></div>
@@ -1443,24 +1520,23 @@ var V32_VIEWS=`
 function renderPenetrate(){
   if(!tools)return;
   var x=b(),ps=x.products,sel=$("#pnProduct");
-  if(!ps.length){
-    pnSelected=null;pnRenderedKey=null;tools.penetrate.productId=null;
-    sel.innerHTML="";$("#pnSource").textContent=source();
-    var rv0=$("#pnReview");if(rv0)rv0.value="";
-    $("#pnCards").innerHTML=emptyStateHtml("当前来源商品");$("#pnPainResult").innerHTML="";$("#pnPainMeta").textContent="本地计算";
+  var ctx=switchPenetrateContext(tools,state.activeSource,ps,pnSelected);pnSelected=ctx.productId;
+  sel.innerHTML=(!pnSelected&&ps.length?'<option value="" selected disabled>请重新选择商品</option>':"")+ps.map(function(p){return '<option value="'+esc(p.id)+'"'+(p.id===pnSelected?' selected':'')+'>'+esc(p.name)+'</option>'}).join("");
+  $("#pnSource").textContent=source();
+  $("#pnReview").disabled=!pnSelected;
+  if(!pnSelected){
+    pnRenderedKey=null;$("#pnReview").value="";
+    $("#pnCards").innerHTML=ps.length?'<div class="notice warn">当前商品已失效，请重新选择商品。</div>':emptyStateHtml("当前来源商品");
+    $("#pnPainResult").innerHTML="";$("#pnPainMeta").textContent="本地计算";
     saveTools();return
   }
-  var ctx=switchPenetrateContext(tools,state.activeSource,ps,pnSelected);pnSelected=ctx.productId;
-  sel.innerHTML=ps.map(function(p){return '<option value="'+esc(p.id)+'"'+(p.id===pnSelected?' selected':'')+'>'+esc(p.name)+'</option>'}).join("");
-  var p=ps.find(function(z){return z.id===pnSelected}),m=mkt(p.marketId),res=calc(p);
-  $("#pnSource").textContent=source();
+  var p=ps.find(function(z){return z.id===pnSelected}),m=mkt(p.marketId);
   var review=$("#pnReview");if(pnRenderedKey!==ctx.key||document.activeElement!==review)review.value=ctx.reviewText;pnRenderedKey=ctx.key;
   var ds=present(p.demandScore)?Number(p.demandScore):null,dLevel=ds===null?"待补":ds>=80?"强需求":ds>=60?"中等需求":ds>=40?"偏弱":"弱需求";
   var c1='<div class="v32-card"><h3>① 需求信号</h3>'+(ds===null?'<div class="v32-kpi">—</div><div class="v32-small">未填写需求热度，不参与结论，不补 0。</div>':'<div class="v32-kpi">'+fmt(ds)+' <small>/ 100 · '+dLevel+'</small></div><div class="v32-bar"><i style="width:'+clamp(ds,0,100)+'%"></i></div><div class="v32-small">来源：商品字段「需求热度」（使用者录入或导入的数据）。阈值：≥80 强需求，≥60 中等，≥40 偏弱。</div>')+'</div>';
-  var comps=x.competitors.filter(function(c){return String(c.market||"").trim().toLowerCase()===String(p.marketId||"").trim().toLowerCase()});
-  var conc=top10Concentration(comps);
-  var c2='<div class="v32-card"><h3>② 竞争集中度（Top10 份额估算）</h3>'+(conc.ok?'<div class="v32-kpi">'+conc.sharePct+'% <small>'+conc.level+'</small></div><div class="v32-bar"><i style="width:'+clamp(conc.sharePct,0,100)+'%;background:var(--purple)"></i></div><div class="v32-small">前 10 销量 '+fmt(conc.top10Sum)+' ÷ 同市场总销量 '+fmt(conc.total)+'（有效竞品 '+conc.count+' 条，销售额以销量近似）。≥70% 高度集中，≥40% 中度集中。</div>':'<div class="v32-kpi">—</div><div class="v32-small">'+esc(conc.message)+'。同市场口径：竞品 market = 商品市场 ID「'+esc(p.marketId||"未设置")+'」，当前匹配 '+comps.length+' 条。</div>')+'</div>';
-  var pq=priceQuantiles(comps.map(function(c){return c.price}));
+  var conc=top10Concentration(x.competitors,p.marketId||""),pq=conc.prices;
+  var c2='<div class="v32-card"><h3>② 竞争集中度（Top10 份额估算）</h3>'+(conc.ok?'<div class="v32-kpi">'+conc.sharePct+'% <small>'+conc.level+'</small></div><div class="v32-bar"><i style="width:'+clamp(conc.sharePct,0,100)+'%;background:var(--purple)"></i></div><div class="v32-small">前 10 销量 '+fmt(conc.top10Sum)+' ÷ 同市场总销量 '+fmt(conc.total)+'（以销量近似销售额）。≥70% 高度集中，≥40% 中度集中。</div>':'<div class="v32-kpi">—</div><div class="v32-small">'+esc(conc.message)+'</div>')+
+    '<div class="v32-small">'+esc(sampleLabel(conc))+'。市场 '+esc(p.marketId||"未设置")+' 内每个商品 ID 仅取最新记录，价格分位数共用此样本。</div></div>';
   var c3='<div class="v32-card"><h3>③ 价格带分布（同市场竞品价）</h3>'+(pq.ok?[["P25",pq.p25],["P50",pq.p50],["P75",pq.p75]].map(function(z){return '<div class="v32-row"><span>'+z[0]+'</span><div class="v32-bar"><i style="width:'+Math.max(2,Math.round(z[1]/pq.max*100))+'%;background:var(--orange)"></i></div><b>'+fmt(z[1])+'</b></div>'}).join("")+'<div class="v32-small">有效竞品价 '+pq.count+' 条，区间 '+fmt(pq.min)+'–'+fmt(pq.max)+'；本商品售价 '+fmt(p.price)+' '+esc(m?m.currency:"")+'。</div>':'<div class="v32-kpi">—</div><div class="v32-small">'+esc(pq.message)+'</div>')+'</div>';
   var pain=analyzePainPoints(ctx.reviewText);
   var c4='<div class="v32-card"><h3>④ 差评痛点 Top5</h3>'+(pain.top.length?pain.top.map(function(t){return '<div class="v32-row"><b>'+esc(t.label)+'</b><div class="v32-bar"><i style="width:'+Math.max(4,Math.round(t.count/pain.top[0].count*100))+'%;background:var(--red)"></i></div><span>'+t.count+' 次</span></div>'}).join("")+'<div class="v32-small">来自 '+pain.reviewCount+' 条差评，命中 '+pain.matchedReviews+' 条；命中词与改进建议见下方「差评痛点分析」。仅计入当前来源当前商品的输入。</div>':'<div class="v32-kpi">—</div><div class="v32-small">'+esc(pain.message||"暂无差评文本")+'，请在下方文本域粘贴差评。</div>')+'</div>';
@@ -1490,10 +1566,11 @@ function renderMatrix(){
   }).join(""):'<tr><td colspan="7" class="v32-empty">暂无竞品行，点击「＋ 添加竞品行」或「载入演示示例」。</td></tr>';
   renderMatrixResult()
 }
-function matrixRowsForScore(){return tools.matrix.rows.map(function(r){return{name:r.name,price:r.price,sales:r.sales,rating:r.rating,ratingCount:r.ratingCount,weightKg:r.weightKg}})}
 function matrixCsvText(result){
   if(!result.ok)return"";
   var rows=[["指标"].concat(result.competitors.map(function(c){return c.name}))];
+  rows.push(["市场"].concat(result.competitors.map(function(c){return c.market||"未指定"})));
+  rows.push(["币种"].concat(result.competitors.map(function(c){return c.currency||"未指定"})));
   result.metrics.forEach(function(m){
     rows.push([m.label+"（0–100 分）"].concat(m.scores.map(function(s){return s==null?"—":s})));
     rows.push([m.label+"（原始值）"].concat(m.raw.map(function(v){return v==null?"—":v})))
@@ -1501,7 +1578,7 @@ function matrixCsvText(result){
   return toCsv(rows)
 }
 function renderMatrixResult(){
-  var result=scoreMatrix(matrixRowsForScore());matrixLast=result;
+  var result=scoreMatrix(tools.matrix.rows,state.markets);matrixLast=result;
   if(!result.ok){$("#mxTable").innerHTML='<div class="v32-empty">'+esc(result.message||"至少填写 1 个竞品")+'</div>';$("#mxRadar").innerHTML=emptyStateHtml("雷达数据");return}
   var head='<table class="v32-table" style="min-width:620px"><thead><tr><th>指标（0–100 分）</th>'+result.competitors.map(function(c,i){return '<th><span style="color:'+MATRIX_COLORS[i%5]+'">●</span> '+esc(c.name)+'</th>'}).join("")+'</tr></thead><tbody>';
   var body=result.metrics.map(function(m){
@@ -1510,7 +1587,9 @@ function renderMatrixResult(){
       return '<td'+(win?' class="win"':'')+'>'+(s==null?'—':(win?'★ ':'')+s)+'</td>'
     }).join("")+'</tr>'
   }).join("");
-  $("#mxTable").innerHTML=head+body+'</tbody></table>'+(result.truncated?'<div class="notice warn">'+esc(result.message)+'</div>':'');
+  var group=result.competitors[0];
+  var context='<div class="v32-small">市场 '+esc(group.market||"未指定")+' · 币种 '+esc(group.currency||"未指定")+'（价格与销售额按同一币种比较）</div>';
+  $("#mxTable").innerHTML=context+head+body+'</tbody></table>'+(result.truncated?'<div class="notice warn">'+esc(result.message)+'</div>':'');
   $("#mxRadar").innerHTML=result.radar+'<div class="v32-chips" style="justify-content:center;margin-top:8px">'+result.competitors.map(function(c,i){return '<span class="v32-chip"><span style="color:'+MATRIX_COLORS[i%5]+'">●</span> '+esc(c.name)+'</span>'}).join("")+'</div>'
 }
 function renderTitleOpt(sync){
@@ -1525,8 +1604,8 @@ function renderTitleResult(){
   h+='<div class="v32-cards" style="margin-top:12px">';
   h+='<div class="v32-card"><h3>① 平台字数校验 · '+esc(o.label)+'（上限 '+o.limit+' 字）</h3><div class="v32-kpi" style="color:'+(o.over?"var(--red)":"var(--green)")+'">'+o.length+' / '+o.limit+' 字</div>'+
     (o.over?'<div class="notice warn">超出 '+(-o.remaining)+' 字，已截断预览：'+esc(o.truncated)+'</div>':'<div class="v32-small">未超限，剩余 '+o.remaining+' 字。</div>')+'</div>';
-  h+='<div class="v32-card"><h3>② 禁用词检查（广告法极限词 + 平台导流词）</h3>'+(o.banned.length?'<div class="v32-chips">'+o.banned.map(function(w){return '<span class="v32-chip bad">'+esc(w)+'</span>'}).join("")+'</div><div class="v32-small">原始标题命中 '+o.banned.length+' 个禁用词；候选版本已自动剔除含禁用词的分词片段。</div>':'<div class="v32-chips"><span class="v32-chip ok">未命中禁用词</span></div>')+'</div>';
-  h+='<div class="v32-card"><h3>③ 分词去重（有效关键词 '+r.keywords.length+' 个）</h3><div class="v32-chips">'+(r.keywords.length?r.keywords.map(function(k){return '<span class="v32-chip">'+esc(k)+'（'+Array.from(k).length+'）</span>'}).join(""):'<span class="v32-empty">无</span>')+'</div>'+(r.blocked.length?'<div class="v32-small" style="margin-top:8px">因含禁用词被剔除：'+r.blocked.map(function(b){return esc(b.word)+'（'+esc(b.banned.join("、"))+'）'}).join("；")+'</div>':'')+'</div>';
+  h+='<div class="v32-card"><h3>② 禁用词检查（广告法极限词 + 平台导流词）</h3>'+(o.banned.length?'<div class="v32-chips">'+o.banned.map(function(w){return '<span class="v32-chip bad">'+esc(w)+'</span>'}).join("")+'</div><div class="v32-small">原始标题命中 '+o.banned.length+' 个禁用词，已在分词前完整剔除。</div>':'<div class="v32-chips"><span class="v32-chip ok">未命中禁用词</span></div>')+'</div>';
+  h+='<div class="v32-card"><h3>③ 分词去重（有效关键词 '+r.keywords.length+' 个）</h3><div class="v32-chips">'+(r.keywords.length?r.keywords.map(function(k){return '<span class="v32-chip">'+esc(k)+'（'+Array.from(k).length+'）</span>'}).join(""):'<span class="v32-empty">无</span>')+'</div></div>';
   h+='<div class="v32-card"><h3>④ 规则摘要</h3><div class="v32-small">分词：内置商品词表最长匹配 + 英文/数字词原样保留（小写），去重后得到关键词。候选模板：关键词直排 / 核心长词前置 / 转化后缀型，均按 '+o.limit+' 字上限截断。覆盖关键词数 = 候选文本中完整出现的关键词个数。</div></div>';
   h+='</div>';
   if(!r.ok){h+='<div class="notice warn">'+esc(r.error)+'</div>';box.innerHTML=h;return}
@@ -1550,12 +1629,13 @@ function renderAds(sync){
   $("#adResult").innerHTML='<div class="v32-cards">'+
     kpi("保本 ROAS",fmt(r.breakEvenRoas),"= 1 ÷ 毛利率")+
     kpi("保本 ACOS",r.breakEvenAcos+"%","广告花费占销售额的上限（= 毛利率）")+
-    kpi("预计每单广告费",fmt(r.adCostPerOrder),"= CPC ÷（CTR × CVR），每单约需 "+fmt(r.clickPerOrder)+" 次点击")+
+    kpi("预计每单广告费",fmt(r.adCostPerOrder),"= CPC ÷ CVR，每单约需 "+fmt(r.clickPerOrder)+" 次点击")+
     kpi("每单毛利",fmt(r.grossPerOrder),"= 客单价 × 毛利率")+
     kpi("预计每单净利",fmt(r.netPerOrder),"= 每单毛利 − 每单广告费",r.profitable?"var(--green)":"var(--red)")+
     kpi("实际 ROAS",fmt(r.actualRoas),"= 客单价 ÷ 每单广告费")+
     kpi("实际 ACOS",r.actualAcos+"%","= 每单广告费 ÷ 客单价")+
-    kpi("保本 CPC",fmt(r.breakEvenCpc),"= 客单价 × 毛利率 × CTR × CVR")+
+    kpi("保本 CPC",fmt(r.breakEvenCpc),"= 客单价 × 毛利率 × CVR")+
+    kpi("曝光转化率",fmt(r.funnel*100)+"%","= CTR × CVR")+
     '</div><div class="notice'+(r.profitable?"":" warn")+'">'+esc(r.message)+'</div>'
 }
 function renderSourcing(){
@@ -1570,18 +1650,19 @@ function renderSourcing(){
 }
 function updateSourcingCalc(){
   var result=compareSuppliers(tools.sourcing.rows);
+  function quote(v){return finite(v)?v.toLocaleString("zh-CN",{maximumSignificantDigits:17}):"—"}
   Array.prototype.forEach.call($("#srcBody").querySelectorAll("tr[data-i]"),function(tr){
     var r=result.rows[Number(tr.dataset.i)];if(!r)return;
-    tr.querySelector("[data-calc='landed']").textContent=r.valid?fmt(r.landedCost):"—";
+    tr.querySelector("[data-calc='landed']").textContent=r.valid?quote(r.landedCost):"—";
     tr.querySelector("[data-calc='batch']").textContent=r.valid?fmt(r.firstBatch):"—";
-    tr.querySelector("[data-calc='rank']").innerHTML=r.valid?('<b>第 '+r.rank+' 名</b>'+(r.rank===1?' <span class="v32-chip ok">最优</span>':'<br><span class="v32-small">比最优贵 '+fmt(r.diffFromBest)+'</span>')):'<span style="color:var(--red)">待完善：'+esc(r.error)+'</span>';
+    tr.querySelector("[data-calc='rank']").innerHTML=r.valid?('<b>第 '+r.rank+' 名</b>'+(r.rank===1?' <span class="v32-chip ok">最优</span>':'<br><span class="v32-small">'+(r.diffFromBest===0?'与最优同价':'比最优贵 '+quote(r.diffFromBest))+'</span>')):'<span style="color:var(--red)">待完善：'+esc(r.error)+'</span>';
     tr.classList.toggle("winrow",r.valid&&r.rank===1)
   });
-  $("#srcMeta").textContent=result.ok?("有效报价 "+result.validCount+" / "+result.count+" 条 · 落地成本最低："+result.best.supplier+"（"+fmt(result.best.landedCost)+" CNY）"):(result.count?"暂无效报价："+result.message:"暂无报价行")
+  $("#srcMeta").textContent=result.ok?("有效报价 "+result.validCount+" / "+result.count+" 条 · 落地成本最低："+result.best.supplier+"（"+quote(result.best.landedCost)+" CNY）"):(result.count?"暂无效报价："+result.message:"暂无报价行")
 }
 function buildSelectionData(){
-  var x=b(),ps=reportProducts();
-  return buildScopedSelectionReport({products:ps,productId:pnSelected,source:source(),generatedAt:iso(),markets:state.markets,weights:state.settings.weights,competitors:x.competitors,tools:tools,sourceId:state.activeSource})
+  var x=b();
+  return buildScopedSelectionReport({products:x.products,productId:pnSelected,source:source(),generatedAt:iso(),markets:state.markets,weights:state.settings.weights,competitors:x.competitors,tools:tools,sourceId:state.activeSource})
 }
 function renderSettings(){
   $("#stCompliance").innerHTML='<table class="v32-table" style="min-width:760px"><thead><tr><th>类目</th><th>识别关键词</th><th>认证要求</th><th>侵权风险</th><th>物流限制</th></tr></thead><tbody>'+COMPLIANCE_RULES.map(function(r){
@@ -1604,18 +1685,28 @@ function bindV32(){
     row[inp.dataset.k]=inp.value;saveTools();renderMatrixResult()
   });
   $("#mxBody").addEventListener("click",function(e){var btn=e.target.closest("[data-mx='del']");if(!btn)return;tools.matrix.rows.splice(Number(btn.dataset.i),1);saveTools();renderMatrix()});
-  $("#mxAddRow").onclick=function(){if(tools.matrix.rows.length>=5){toast("最多 5 个竞品");return}tools.matrix.rows.push({name:"",price:"",sales:"",rating:"",ratingCount:"",weightKg:""});saveTools();renderMatrix();var ins=$("#mxBody").querySelectorAll("input[data-k='name']");if(ins.length)ins[ins.length-1].focus()};
+  $("#mxAddRow").onclick=function(){
+    var rows=tools.matrix.rows,group=rows[0]||{};
+    if(rows.length>=5){toast("最多 5 个竞品");return}
+    rows.push({name:"",market:group.market||"",currency:group.currency||"",price:"",sales:"",rating:"",ratingCount:"",weightKg:""});
+    saveTools();renderMatrix();var ins=$("#mxBody").querySelectorAll("input[data-k='name']");if(ins.length)ins[ins.length-1].focus()
+  };
   $("#mxDemo").onclick=function(){tools.matrix.rows=demoMatrixRows();saveTools();renderMatrix();toast("已载入演示竞品（演示数据）")};
   $("#mxClear").onclick=function(){tools.matrix.rows=[];saveTools();renderMatrix();toast("矩阵已清空")};
-  $("#mxExport").onclick=function(){var result=scoreMatrix(matrixRowsForScore());if(!result.ok){toast(result.message||"暂无矩阵可导出");return}download("crossborder-competitor-matrix-"+day()+".csv",matrixCsvText(result),"text/csv;charset=utf-8");toast("矩阵 CSV 已下载")};
+  $("#mxExport").onclick=function(){var result=scoreMatrix(tools.matrix.rows,state.markets);if(!result.ok){toast(result.message||"暂无矩阵可导出");return}download("crossborder-competitor-matrix-"+day()+".csv",matrixCsvText(result),"text/csv;charset=utf-8");toast("矩阵 CSV 已下载")};
   $("#mxImportBtn").onclick=function(){
-    var text=$("#mxImportText").value.trim();if(!text){toast("请先粘贴竞品 CSV 或 JSON");return}
-    var fmt=text.charAt(0)==="["||text.charAt(0)==="{"?"json":"csv",res=parseCompetitorImport(text,fmt);
-    $("#mxImportMsg").innerHTML=res.errors.length?'<div class="notice warn">'+res.errors.slice(0,8).map(esc).join("<br>")+(res.errors.length>8?"<br>…共 "+res.errors.length+" 条问题":"")+'</div>':"";
-    if(!res.rows.length){toast("没有可用的竞品记录");return}
-    var rows=res.rows.slice(0,5).map(function(c){return{name:c.title||c.productId,price:c.price,sales:c.sales,rating:c.rating,ratingCount:c.ratingCount,weightKg:c.weightKg}});
-    tools.matrix.rows=rows;saveTools();renderMatrix();
-    toast("已填充 "+rows.length+" 个竞品"+(res.rows.length>5?"（已忽略后 "+(res.rows.length-5)+" 条）":""))
+    var text=$("#mxImportText").value,trimmed=text.trim();if(!trimmed){toast("请先粘贴竞品 CSV 或 JSON");return}
+    var fmt=trimmed.charAt(0)==="["||trimmed.charAt(0)==="{"?"json":"csv",res=parseCompetitorImport(fmt==="json"?trimmed:text,fmt,true);
+    var result=scoreMatrix(res.rows,state.markets),msg=$("#mxImportMsg");
+    var details=res.errors.slice(0,8).map(esc).join("<br>")+(res.errors.length>8?"<br>…共 "+res.errors.length+" 条问题":"");
+    if(!result.ok){
+      var reason=res.rows.length?result.message:"没有可用的竞品记录";
+      msg.innerHTML='<div class="notice warn">未导入，已保留原矩阵。'+esc(reason)+(details?'<br>'+details:'')+'</div>';
+      toast(reason);return
+    }
+    msg.innerHTML=details?'<div class="notice warn"><b>部分导入，已跳过异常记录</b><br>'+details+'</div>':"";
+    tools.matrix.rows=result.competitors;saveTools();renderMatrix();
+    toast("已填充 "+result.count+" 个竞品"+(result.truncated?"（已忽略后 "+result.truncated+" 条）":""))
   };
   $("#mxImportDemo").onclick=function(){$("#mxImportText").value=demoMatrixCsv();toast("已填入示例 CSV（演示数据）")};
   $("#toPlatform").onchange=function(){tools.title.platform=this.value;saveTools();renderTitleOpt(false)};
@@ -1633,8 +1724,12 @@ function bindV32(){
   $("#srcAdd").onclick=function(){if(tools.sourcing.rows.length>=30){toast("最多 30 行报价");return}tools.sourcing.rows.push({supplier:"",supplyPrice:"",moq:"",freightPerUnit:"",paymentDays:""});saveTools();renderSourcing();var ins=$("#srcBody").querySelectorAll("input[data-k='supplier']");if(ins.length)ins[ins.length-1].focus()};
   $("#srcDemo").onclick=function(){tools.sourcing.rows=demoSupplierRows();saveTools();renderSourcing();toast("已载入演示报价（演示数据）")};
   $("#srcExport").onclick=function(){var result=compareSuppliers(tools.sourcing.rows);if(!result.count){toast("暂无报价可导出");return}download("crossborder-sourcing-"+day()+".csv",supplierCsv(result),"text/csv;charset=utf-8");toast("货源比价 CSV 已下载")};
-  $("#exportSelectionHtml").onclick=function(){var rep=buildSelectionData();if(!rep){toast("当前来源没有商品");return}download(rep.filenameBase+".html",rep.html,"text/html;charset=utf-8");toast("选品报告 HTML 已下载")};
-  $("#exportSelectionCsv").onclick=function(){var rep=buildSelectionData();if(!rep){toast("当前来源没有商品");return}download(rep.filenameBase+".csv",rep.csv,"text/csv;charset=utf-8");toast("选品报告 CSV 已下载")}
+  function exportSelection(format){
+    var rep=buildSelectionData();if(!rep){toast("未找到当前商品，请到五维穿透卡重新选择商品");return}
+    download(rep.filenameBase+"."+format,rep[format],"text/"+format+";charset=utf-8");toast("选品报告 "+format.toUpperCase()+" 已下载")
+  }
+  $("#exportSelectionHtml").onclick=function(){exportSelection("html")};
+  $("#exportSelectionCsv").onclick=function(){exportSelection("csv")}
 }
 function renderV32(){if(!tools)return;renderPenetrate();renderMatrix();renderTitleOpt(true);renderAds(true);renderSourcing()}
 function initV32(){
