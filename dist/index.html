@@ -586,7 +586,8 @@ function shippingRatio(p,m){
   var cost=shippingCost(p,m);
   return cost!==null&&present(p.price)&&p.price>0?cost/Number(p.price):null
 }
-function calculateProfit(x){
+// 共用未舍入的定点成本和利润，销量门槛不可由显示到分的净利倒推。
+function profitBasis(x){
   x=x||{};
   var m=x.market;
   if(!m||!m.id)return{ok:false,errorCode:"missing_market",message:"缺少市场配置，不能计算利润"};
@@ -604,15 +605,24 @@ function calculateProfit(x){
   var proceeds=(u-commission)*u*factor,profit=price*(u-commission)*factor-cost;
   var K=decimalRatio(cost,scale),net=decimalRatio(profit,scale),margin=decimalRatio(profit,price*u*factor);
   if(![K,net,margin,K/(1-Number(m.commissionRate))].every(finite))return{ok:false,errorCode:"invalid_cost",message:"金额超出计算范围"};
-  var targets={},targetReasons={},targetCodes={},beRes=minimumCentPrice(cost,proceeds);
+  return{ok:true,K,net,margin,cost,profit,proceeds,scale,rate,currency:m.currency}
+}
+function profitFloor(basis,rate=0n,unit=1n){
+  return minimumCentPrice(basis.cost*unit,basis.proceeds*unit-rate*basis.scale)
+}
+function profitSummary(basis){
+  if(!basis.ok)return basis;
+  var {K,net,margin,profit,rate,currency}=basis;
+  var targets={},targetReasons={},targetCodes={},beRes=profitFloor(basis);
   [20,30,40].forEach(function(t){
-    var r=minimumCentPrice(100n*cost,100n*proceeds-BigInt(t)*scale);
+    var r=profitFloor(basis,BigInt(t),100n);
     targets[t]=r.ok?r.price:null;targetReasons[t]=r.ok?"":r.reason;targetCodes[t]=r.ok?"":r.code
   });
   return{ok:true,K:r2(K),netProfit:r2(net)+0,netMargin:margin,breakEvenPrice:beRes.ok?beRes.price:null,
     breakEvenReason:beRes.ok?"":beRes.reason,breakEvenCode:beRes.ok?"":beRes.code,
-    targets:targets,targetReasons:targetReasons,targetCodes:targetCodes,negativeGrossMargin:profit<0n,breakEven:profit===0n,effectiveExchangeRate:rate,currency:m.currency}
+    targets:targets,targetReasons:targetReasons,targetCodes:targetCodes,negativeGrossMargin:profit<0n,breakEven:profit===0n,effectiveExchangeRate:rate,currency:currency}
 }
+function calculateProfit(x){return profitSummary(profitBasis(x))}
 function clamp(v,a,b){return Math.max(a,Math.min(b,v))}
 function normalizeDimensions(x){x=x||{};return{demand:present(x.demand)?clamp(Number(x.demand),0,100):null,competition:present(x.competitionCount)?r2(clamp(100-Number(x.competitionCount)/20*100,0,100)):null,logistics:present(x.logisticsCostRatio)?r2(clamp(100-Number(x.logisticsCostRatio)*100,0,100)):null}}
 function weightedGrade(s){return!finite(s)?"":s>=WEIGHT.S?"S":s>=WEIGHT.A?"A":s>=WEIGHT.B?"B":"C"}
@@ -1452,6 +1462,9 @@ function optimizeTitle(raw,platformKey){
 }
 // ⑦ 广告估算器。CTR、CVR、毛利率用 0–1 比例；分母 ≤ 0 一律返回中文错误，绝不产生 NaN。
 function breakEvenAcosPct(margin){return r2(margin*100)}
+function adBreakEven(margin){
+  return{breakEvenRoas:margin>0?r2(1/margin):null,breakEvenAcos:margin>=0?breakEvenAcosPct(margin):null}
+}
 function estimateAds(input){
   input=input||{};
   function err(code,message){return{ok:false,errorCode:code,message:message}}
@@ -1470,8 +1483,8 @@ function estimateAds(input){
   var threshold=p*m*v,delta=threshold-cost*u2;
   var gross=decimalNumber(p*m,2*fixed.places),cpcBE=decimalNumber(threshold,3*fixed.places);
   var adCost=decimalRatio(cost,v),net=decimalRatio(delta,u2*v);
-  var funnel=ctr*cvr,roasBE=1/margin,roas=price/adCost,acos=adCost/price;
-  var out={ok:true,funnel:funnel,clickPerOrder:r2(1/cvr),breakEvenRoas:r2(roasBE),breakEvenAcos:breakEvenAcosPct(margin),breakEvenAcosRatio:margin,
+  var funnel=ctr*cvr,roas=price/adCost,acos=adCost/price;
+  var out={ok:true,funnel:funnel,clickPerOrder:r2(1/cvr),...adBreakEven(margin),breakEvenAcosRatio:margin,
     adCostPerOrder:r2(adCost),grossPerOrder:r2(gross),netPerOrder:r2(net)+0,actualRoas:r2(roas),actualAcos:r2(acos*100),breakEvenCpc:r2(cpcBE),profitable:delta>=0n,
     message:delta===0n?"当前参数下每单广告净利为零，恰好保本":delta>0n?"当前参数下每单广告净利为正，可放量后持续观察实际 ROAS 是否高于保本线":"当前参数下每单广告净利为负，需降低 CPC、提升转化率或客单价"};
   var keys=["clickPerOrder","breakEvenRoas","adCostPerOrder","grossPerOrder","netPerOrder","actualRoas","actualAcos","breakEvenCpc"];
@@ -1898,6 +1911,138 @@ function healthReportMarkdown(report){
   group("错误",errors);group("警告",warnings);
   return lines.join("\n")+"\n"
 }
+// v3.6 只看当前来源。重复的存档 ID 不能静默选中其中一件。
+function selectionScope(state){
+  var src=state?.activeSource,bucket=state?.sources?.[src],products=new Map();
+  if((src==="demo"||src==="imported")&&Array.isArray(bucket?.products)){
+    for(var p of bucket.products){
+      if(typeof p?.id==="string"&&p.id.trim())products.set(p.id,products.has(p.id)?null:p)
+    }
+  }
+  var markets=marketIndex(Array.isArray(state?.markets)?state.markets:[]).byId;
+  function lookup(id){
+    if(typeof id!=="string"||!id.trim())return{error:"商品 ID 不能为空"};
+    if(!products.has(id))return{error:"当前来源不存在商品 "+id};
+    if(!products.get(id))return{error:"当前来源商品 ID 重复，无法确定商品 "+id};
+    var product=analysisProduct(products.get(id));
+    return{product,market:analysisMarket(markets.get(marketKey(product.marketId)),product)}
+  }
+  return{lookup,source:src==="demo"?"演示数据":"已导入"}
+}
+var COMPARE_AXES=[
+  {key:"demand",label:"需求",metric:"需求热度"},
+  {key:"competition",label:"竞争",metric:"竞品数"},
+  {key:"logistics",label:"物流",metric:"物流成本占比"}
+];
+var COMPARE_MISSING="未评分（数据不足）";
+function comparisonMetric(row,key){
+  var value=row.raw[key];
+  return value===null?COMPARE_MISSING:key==="logistics"?r2(value*100)+"%":String(value)
+}
+function compareSelectionCandidates(state,productIds,weights){
+  var scope=selectionScope(state),errors=[],warnings=[],seen=new Set(),items=[];
+  for(var id of Array.isArray(productIds)?productIds:[]){
+    if(seen.has(id)){warnings.push("已跳过重复商品 ID "+(typeof id==="string"?id:""));continue}
+    seen.add(id);
+    var item=scope.lookup(id);
+    if(item.error){warnings.push(item.error);continue}
+    if(items.length===5){warnings.push("超过 5 件，已截取前 5 件有效商品");break}
+    items.push(item)
+  }
+  if(items.length<2)errors.push("请选择 2 至 5 件不同的有效商品");
+  var input=weights===undefined?state?.settings?.weights:weights;
+  var w=COMPARE_AXES.every(a=>parseDecimalNumber(input?.[a.key])!==null)?parseWeights(input):null;
+  if(!w)errors.push(WEIGHT_ERROR);
+  if(errors.length)return{ok:false,errors,warnings,rows:[],csv:"",markdown:""};
+  var rows=items.map(function({product:p,market:m}){
+    var ratio=shippingRatio(p,m),raw={demand:p.demandScore,competition:p.competitorCount,logistics:finite(ratio)&&finite(ratio*100)?ratio:null};
+    var dims=normalizeDimensions({demand:raw.demand,competitionCount:raw.competition,logisticsCostRatio:raw.logistics});
+    var weighted=computeWeightedScore(dims,w),missing=COMPARE_AXES.filter(a=>dims[a.key]===null).map(a=>a.metric);
+    return{productId:p.id,name:String(p.name??""),marketId:marketKey(p.marketId),raw,dims,missing,
+      score:weighted.ok?weighted.score:null,grade:weighted.ok?weighted.grade:null,rank:null}
+  });
+  rows.sort((a,b)=>(b.score??-1)-(a.score??-1)||(a.productId<b.productId?-1:a.productId>b.productId?1:0));
+  rows.forEach(function(row,i){
+    if(row.score!==null)row.rank=i&&rows[i-1].score===row.score?rows[i-1].rank:i+1
+  });
+  var rule="总分按 "+SCORE_PRECISION+" 位小数降序，同分并列并跳号（1、1、3），同名次按商品 ID 升序。缺任一维度不计总分和排名。";
+  var weightText=COMPARE_AXES.map(a=>a.label+" "+w[a.key]+"%").join(" · ");
+  var csv=[["来源","排名","商品 ID","商品名称","市场"].concat(COMPARE_AXES.flatMap(a=>[a.metric,a.label+"分（权重 "+w[a.key]+"%）"]),["加权总分","等级","缺失指标"])];
+  var md=["# 选品对比 · "+scope.source,"",weightText,rule,""];
+  for(var row of rows){
+    var fields=[scope.source,row.rank??"不排名",row.productId,row.name,row.marketId],metrics=[];
+    for(var axis of COMPARE_AXES){
+      var key=axis.key,value=comparisonMetric(row,key);
+      fields.push(row.raw[key]===null?COMPARE_MISSING:key==="logistics"?value:row.raw[key],row.dims[key]??COMPARE_MISSING);
+      metrics.push(axis.metric+" "+value+(row.dims[key]===null?"":"（"+row.dims[key]+" 分）"))
+    }
+    csv.push(fields.concat([row.score??COMPARE_MISSING,row.grade??COMPARE_MISSING,row.missing.join("、")]));
+    md.push("- "+(row.rank===null?"不排名":"第 "+row.rank+" 名")+" · "+markdownText(row.name)+" · "+markdownText(row.productId)+" · "+markdownText(row.marketId)+
+      " · "+(row.score===null?COMPARE_MISSING:"总分 "+row.score+" "+row.grade),"  - "+metrics.join(" · "))
+  }
+  for(var warning of warnings)md.push("- 提示 · "+markdownText(warning));
+  return{ok:true,errors,warnings,source:scope.source,weights:w,weightText,rule,rows,csv:toCsv(csv),markdown:md.join("\n")+"\n"}
+}
+// 先按百分数降价再减每件券额，最后一次四舍五入到分。
+function campaignPrice(price,discountPct,coupon){
+  var fixed=decimalUnits([price,discountPct,coupon]),[base,off,voucher]=fixed.values,u=fixed.unit;
+  var cents=base*(100n*u-off)-100n*u*voucher;
+  return cents<=0n?0:Number((2n*cents+u*u)/(2n*u*u))/100
+}
+// 广告费为整场固定支出。以未舍入的每件利润减去目标利润后，余额用来覆盖广告费。
+function campaignGoal(basis,price,adSpend,targetRate){
+  var fixed=decimalUnits([price,adSpend,targetRate]),[sale,ads,rate]=fixed.values,u=fixed.unit;
+  var target=profitFloor(basis,rate,u);
+  var room=basis.profit*u*u-sale*rate*basis.scale,budget=ads*u*basis.scale;
+  var goal={targetPrice:target.price,minUnits:null,afterAdProfit:null,afterAdMargin:null,gap:""};
+  if(!target.ok)goal.gap="目标利润率不可达。"+target.reason;
+  else if(room<0n)goal.gap="广告前利润率未达标，折后价至少需提高 "+r2(target.price-price)+" "+basis.currency+"。";
+  else if(room===0n&&budget>0n)goal.gap="广告前利润率刚好达标，无余额覆盖广告费。请提高售价或降低目标。";
+  else{
+    var units=budget===0n?1n:(budget+room-1n)/room;
+    if(units>BigInt(Number.MAX_SAFE_INTEGER))goal.gap="所需销量超出安全整数范围，请减少广告投入或提高售价。";
+    else{
+      var net=basis.profit*u*units-ads*basis.scale;
+      goal.minUnits=Number(units);
+      goal.afterAdProfit=r2(decimalRatio(net,basis.scale*u*units));
+      goal.afterAdMargin=decimalRatio(net,basis.scale*sale*units)
+    }
+  }
+  return goal
+}
+function simulateCampaign(state,productId,params){
+  var scope=selectionScope(state),{product:p,market:m,error}=scope.lookup(productId),errors=[],warnings=[];
+  function fail(message){if(message)errors.push(message);return{ok:false,errors,warnings:[]}}
+  if(error)return fail(error);
+  if(!record(params))return fail("请填写情景参数");
+  function number(key){
+    return Object.hasOwn(params,key)?parseDecimalNumber(params[key]):0
+  }
+  var discountPct=number("discountPct"),coupon=number("coupon"),adSpend=number("adSpend"),targetMarginPct=number("targetMarginPct");
+  var targetRate=parsePercentInput(targetMarginPct);
+  if(!(discountPct>0&&discountPct<100))errors.push("降价百分比必须是大于 0 且小于 100 的数字");
+  if(coupon===null||coupon<0||coupon>MAX_SAFE_PRICE)errors.push("每件优惠券金额必须是 0 至 "+MAX_SAFE_PRICE+" 的有效数字");
+  if(adSpend===null||adSpend<0||adSpend>MAX_SAFE_PRICE)errors.push("广告投入必须是 0 至 "+MAX_SAFE_PRICE+" 的有效数字");
+  if(targetRate===null||targetRate<0||targetRate>=1)errors.push("目标利润率必须是大于等于 0 且小于 100 的数字");
+  if(!m)errors.push("市场配置缺失、重复或币种不匹配");
+  if(!p.price||p.price>MAX_SAFE_PRICE)errors.push("原售价缺失或超出安全范围");
+  if(errors.length)return fail();
+  var discountedPrice=campaignPrice(p.price,discountPct,coupon);
+  if(discountedPrice<=0)return fail("折后价必须大于 0，请降低折扣或优惠券金额");
+  var basis=profitBasis({price:discountedPrice,purchasePrice:p.purchasePrice,weightKg:p.weightKg,market:m});
+  if(!basis.ok)return fail(basis.message);
+  var pr=profitSummary(basis),ads=adBreakEven(pr.netMargin);
+  if(pr.breakEvenPrice===null)return fail(pr.breakEvenReason);
+  if(!finite(pr.netMargin*100)||(basis.profit>0n&&!finite(ads.breakEvenRoas)))return fail("利润率或保本 ROAS 超出可计算范围");
+  if(pr.negativeGrossMargin)warnings.push("折后价低于保本价 "+pr.breakEvenPrice+" "+m.currency+"，未投广告已亏损。");
+  else if(pr.breakEven)warnings.push("折后价恰好保本，无可用广告预算。");
+  var goal=campaignGoal(basis,discountedPrice,adSpend,targetRate);
+  if(goal.gap)warnings.push(goal.gap);
+  return{ok:true,errors,warnings,source:scope.source,productId,name:String(p.name??""),currency:m.currency,
+    originalPrice:p.price,discountPct,coupon,adSpend,targetMarginPct,discountedPrice,
+    netProfit:pr.netProfit,netMargin:pr.netMargin,breakEvenPrice:pr.breakEvenPrice,belowBreakEven:pr.negativeGrossMargin,
+    ...ads,...goal}
+}
 function fmtNum(x){return present(x)?Number(x).toLocaleString("zh-CN",{maximumFractionDigits:2}):"—"}
 root.__ecCore={SCHEMA_VERSION:3,openSession:openSession,restoreState:restoreState,parseWeights:parseWeights,
   evaluateProduct:evaluateProduct,importCompetitors:importCompetitors,priceMeans:priceMeans,line:line,
@@ -1920,6 +2065,7 @@ Object.assign(root.__ecCore,{normMarket:normMarket,normProduct:normProduct,valid
 Object.assign(root.__ecCore,{parseDecimalNumber:parseDecimalNumber,parseCountValue:parseCountValue,aliasFieldConflicts:aliasFieldConflicts,compLegacySpaceKey:compLegacySpaceKey,fileSizeError:fileSizeError,errorDetailsHtml:errorDetailsHtml,MAX_IMPORT_BYTES:MAX_IMPORT_BYTES,savedToast:savedToast,syncMemoryWarn:syncMemoryWarn});
 Object.assign(root.__ecCore,{buildDiagnosisMarkdown:buildDiagnosisMarkdown,competitorPriceBands:competitorPriceBands,profitSensitivityMatrix:profitSensitivityMatrix,sensitivityMatrixCsv:sensitivityMatrixCsv});
 Object.assign(root.__ecCore,{diagnoseDataHealth:diagnoseDataHealth,healthReportMarkdown:healthReportMarkdown});
+Object.assign(root.__ecCore,{compareSelectionCandidates,simulateCampaign});
 if(typeof document==="undefined")return;
 document.head.insertAdjacentHTML("beforeend","<style>.price-means{display:flex;flex-wrap:wrap;gap:4px 12px;font-size:15px}.price-means span{white-space:nowrap}.v3-radar{display:grid;grid-template-columns:1fr 1fr;gap:14px}.v3-radar svg{width:100%;height:240px}.v3-small{color:var(--muted);font-size:12px}.v3-score{font-size:28px;font-weight:800}.v3-item{display:grid;grid-template-columns:140px 45px 1fr;gap:8px;padding:8px 0;border-bottom:1px solid #eef2f7;font-size:12px}.v3-item:last-child{border:0}.v3-pending{color:var(--orange)}@media(max-width:780px){.v3-radar{grid-template-columns:1fr}}<\/style>");
 document.body.innerHTML="<div class=\"app\"><aside class=\"side\" id=\"side\"><div class=\"brand\"><span class=\"mark\">雷</span><div><b>跨境雷达 · CommerceOS</b><small>离线经营决策工作台</small></div></div><nav class=\"nav\" id=\"nav\"><button class=\"active\" data-view=\"overview\">⌂ 数据大屏</button><button data-view=\"products\">▣ 商品与利润</button><button data-view=\"markets\">◎ 市场配置</button><button data-view=\"competitors\">≋ 竞品数据</button><button data-view=\"scoring\">◈ 双评分</button><button data-view=\"trends\">⌁ 趋势与雷达</button><button data-view=\"reports\">⇩ 报告与备份</button></nav><div class=\"side-foot\"><span class=\"badge\">● 数据模式 · v3</span><br><span id=\"sideSource\">来源：演示数据</span><br><span id=\"sideUpdated\">更新时间：尚未保存</span></div></aside><main class=\"main\"><header class=\"top\"><div><button class=\"hamb\" id=\"hamb\" aria-label=\"打开导航\">☰</button><span class=\"crumb\"><b id=\"pageTitle\">数据大屏</b> / CommerceOS</span></div><div id=\"status\" class=\"source-status\" role=\"status\"></div></header><div class=\"wrap\"><div id=\"memoryWarn\" class=\"notice warn\" role=\"alert\" hidden style=\"margin-bottom:14px\"></div><section class=\"view active\" id=\"view-overview\"><div class=\"head\"><div><h1>数据大屏</h1><p>所有指标按当前来源和本地记录实时计算。</p></div><div class=\"actions\"><select id=\"sourceSelect\" class=\"select\" aria-label=\"数据来源\"><option value=\"demo\">演示数据</option><option value=\"imported\">已导入</option></select><button class=\"btn primary\" data-go=\"products\">编辑商品</button></div></div><div class=\"grid metrics\" id=\"metrics\"></div><div class=\"grid two\"><div class=\"card box\"><div class=\"title\"><h2>每日快照趋势</h2><select class=\"select\" id=\"overviewPeriod\"><option value=\"7\">近 7 天</option><option value=\"14\">近 14 天</option><option value=\"30\">近 30 天</option></select></div><div class=\"chart\" id=\"overviewChart\"></div><div id=\"overviewCompare\"></div></div><div class=\"card box\"><div class=\"title\"><h2>当前数据摘要</h2><span class=\"pill\">真实计算</span></div><div id=\"overviewSummary\"></div></div></div><div class=\"card box\" style=\"margin-top:15px\"><h2>来源说明</h2><div id=\"overviewConclusion\"></div></div></section><section class=\"view\" id=\"view-products\"><div class=\"head\"><div><h1>商品与利润</h1><p>商品编辑后实时重算利润与评分。</p></div><button class=\"btn primary\" id=\"addProduct\">＋ 新增商品</button></div><div class=\"card box\"><div class=\"toolbar\"><input class=\"search\" id=\"productSearch\" placeholder=\"搜索商品名称 / ID\"><select class=\"select\" id=\"productStatus\"><option value=\"all\">全部状态</option><option value=\"active\">已启用</option><option value=\"draft\">待补数据</option><option value=\"inactive\">已下架</option><option value=\"warn\">待优化</option></select><span id=\"productCount\" class=\"muted\"></span></div><div class=\"tablewrap\"><table class=\"table\"><thead><tr><th>商品</th><th>市场</th><th>P / 采购价</th><th>重量</th><th>净利</th><th>规则分</th><th>加权分</th><th>来源</th><th>操作</th></tr></thead><tbody id=\"productBody\"></tbody></table></div></div></section><section class=\"view\" id=\"view-markets\"><div class=\"head\"><div><h1>市场配置</h1><p>8 个市场预设可编辑并持久化。</p></div><button class=\"btn primary\" id=\"addMarket\">＋ 添加市场</button></div><div class=\"notice\">利润公式 K = 采购价×有效汇率 + 物流基础费 + 重量×每kg费用。反向汇率先取倒数。缺市场配置禁止计算。</div><div class=\"grid market-grid\" id=\"marketGrid\" style=\"margin-top:15px\"></div></section><section class=\"view\" id=\"view-competitors\"><div class=\"head\"><div><h1>竞品数据</h1><p>文件导入自动切换到已导入区。手工录入保存在当前来源。</p></div><div class=\"actions\"><label class=\"file-label\">导入 CSV / JSON<input type=\"file\" id=\"competitorFile\" accept=\".csv,.json\"></label><button class=\"btn primary\" id=\"addCompetitor\">＋ 手工录入</button></div></div><div class=\"card box\"><div class=\"toolbar\"><input class=\"search\" id=\"competitorSearch\" placeholder=\"搜索竞品\"><span id=\"competitorCount\" class=\"muted\"></span></div><div id=\"importMsg\"></div><div class=\"tablewrap\"><table class=\"table\"><thead><tr><th>市场 / 店铺</th><th>ID / 标题</th><th>价格</th><th>销量</th><th>评分 / 评分数</th><th>重量</th><th>来源 / 时间</th><th>操作</th></tr></thead><tbody id=\"competitorBody\"></tbody></table></div></div></section><section class=\"view\" id=\"view-scoring\"><div class=\"head\"><div><h1>双评分引擎</h1><p>规则评分 8 项满分 90。缺维度时加权评分停算。</p></div><div class=\"actions\"><select class=\"select\" id=\"scoreProduct\"></select><select class=\"select\" id=\"scoreSource\"><option value=\"demo\">演示数据</option><option value=\"imported\">已导入</option></select></div></div><div id=\"scoringEmpty\"></div><div class=\"grid scoregrid\" id=\"scoringContent\"><div class=\"card box\"><div class=\"title\"><h2>规则评分明细</h2><span class=\"pill\" id=\"ruleGrade\"></span></div><div id=\"ruleItems\"></div><div class=\"formula\">≥80 强烈推荐 · ≥70 可以测款 · ≥60 谨慎考虑 · ＜60 直接放弃</div></div><div class=\"card box\"><div class=\"title\"><h2>加权评分</h2><span class=\"pill\" id=\"weightedGrade\"></span></div><div class=\"weights\"><label>需求 %<input id=\"weightDemand\" type=\"number\" min=\"0\" max=\"100\" step=\"any\" required></label><label>竞争 %<input id=\"weightCompetition\" type=\"number\" min=\"0\" max=\"100\" step=\"any\" required></label><label>物流 %<input id=\"weightLogistics\" type=\"number\" min=\"0\" max=\"100\" step=\"any\" required></label></div><button class=\"btn small primary\" id=\"applyWeights\" style=\"margin-top:10px\">应用权重</button><div id=\"weightedMessage\"></div><div id=\"dimensionRows\"></div><div class=\"formula\">需求=clamp(热度,0,100)。竞争=clamp(100−竞品数÷20×100,0,100)。物流=clamp(100−物流成本占售价×100,0,100)。S≥85，A≥70，B≥55，C＜55。</div></div></div></section><section class=\"view\" id=\"view-trends\"><div class=\"head\"><div><h1>趋势与雷达</h1><p>首次使用只有当天快照，缺日断线。任一期缺数据或前期为 0 时，环比显示 —。</p></div><div class=\"actions\"><select class=\"select\" id=\"trendProduct\"></select><select class=\"select\" id=\"trendPeriod\"><option value=\"7\">近 7 天</option><option value=\"14\">近 14 天</option><option value=\"30\">近 30 天</option></select><button class=\"btn primary\" id=\"recordSnapshot\">记录今日快照</button></div></div><div class=\"grid two\"><div class=\"card box\"><div class=\"title\"><h2>每日快照销量</h2><span id=\"trendDelta\" class=\"pill\">环比 —</span></div><div class=\"chart\" id=\"trendChart\"></div><div id=\"trendCompare\"></div></div><div class=\"card box\"><h2>加权三维雷达</h2><div id=\"radarPanel\" class=\"v3-radar\"></div></div></div></section><section class=\"view\" id=\"view-reports\"><div class=\"head\"><div><h1>报告与备份</h1><p>导出当前来源和筛选范围。</p></div><div class=\"actions\"><button class=\"btn primary\" id=\"exportCsv\">下载 CSV</button><button class=\"btn outline\" id=\"exportHtml\">下载 HTML 报告</button></div></div><div class=\"card box\"><div class=\"toolbar\"><input class=\"search\" id=\"reportSearch\" placeholder=\"筛选报告商品\"><span id=\"reportCount\" class=\"muted\"></span></div><div id=\"reportPreview\"></div></div><div class=\"card box\" style=\"margin-top:15px\"><h2>全部状态 JSON</h2><div class=\"actions\"><button class=\"btn ghost\" id=\"exportState\">导出全部状态 JSON</button><label class=\"file-label\">导入全部状态 JSON<input type=\"file\" id=\"stateFile\" accept=\".json\"></label><button class=\"btn ghost\" id=\"exportPrevious\" hidden>下载恢复前备份</button></div><p class=\"muted\">仅接受完整 v3 备份，恢复前自动保留上一份状态。内存模式下请在关闭页面前下载备份。XLSX 导出、实时授权采集和平台 API 留待后续版本。</p></div></section></div></main></div><div class=\"modal-bg\" id=\"modalBg\" role=\"dialog\" aria-modal=\"true\" aria-labelledby=\"modalTitle\"><div class=\"modal\"><h2 id=\"modalTitle\"></h2><div id=\"modalBody\"></div><div class=\"modalfoot\"><button class=\"btn ghost\" id=\"modalCancel\">取消</button><button class=\"btn primary\" id=\"modalConfirm\">保存</button></div></div></div><div id=\"toast\" class=\"toast\" role=\"status\" aria-live=\"polite\"></div>";
@@ -2015,7 +2161,7 @@ function reportProducts(){var q=($("#reportSearch").value||"").toLowerCase();ret
 function renderReports(){var ps=reportProducts();$("#reportCount").textContent="当前来源 "+source()+" · 商品 "+ps.length+" 件 · 竞品 "+b().competitors.length+" 条";$("#reportPreview").innerHTML=ps.length?"<div class=\"tablewrap\"><table class=\"table\"><thead><tr><th>商品</th><th>净利</th><th>目标价20%</th><th>目标价30%</th><th>目标价40%</th><th>规则档位</th><th>加权等级</th><th>来源</th></tr></thead><tbody>"+ps.map(function(p){var s=calc(p);return"<tr><td>"+esc(p.name)+"<br>"+esc(p.id)+"</td><td>"+(s.profit.ok?money(s.profit.netProfit,s.profit.currency):esc(s.profit.message))+"</td><td>"+[20,30,40].map(function(k){return s.profit.ok?(finite(s.profit.targets[k])?money(s.profit.targets[k],s.profit.currency):s.profit.targetCodes&&s.profit.targetCodes[k]==="overflow"?"超出可计算范围":"—"):"—"}).join("</td><td>")+"</td><td>"+(s.rule.insufficient?esc(s.rule.grade)+"<br><span class='muted'>待补："+esc(s.rule.pendingItems.join("、"))+"</span>":s.rule.score+" · "+esc(s.rule.grade))+"</td><td>"+(s.weighted.ok?s.weighted.score+" · "+s.weighted.grade:"—")+"</td><td>"+esc(source())+"</td></tr>"}).join("")+"</tbody></table></div>":emptyStateHtml("报告记录")}
 function renderAll(){
   syncStatus();renderOverview();renderProducts();renderMarkets();renderCompetitors();renderScoring();renderTrends();renderReports();
-  if(tools){renderPenetrate();renderMatrix();if(healthReport)renderDataHealth()}
+  if(tools){renderSelection();renderPenetrate();renderMatrix();if(healthReport)renderDataHealth()}
   if(session.marketIssues&&session.marketIssues.length)toast("存档中有未载入的记录，请在数据大屏查看详情")
 }
 function renderQuarantineNotice(){
@@ -2392,6 +2538,32 @@ var V32_CSS=`:root{--v32line:#edf1f6}
 .sensitivity td.even{background:#fff1d8;color:#90500a}
 .sensitivity b{font-size:14px}
 .diagnosis .v32-small{color:#596d89}
+#view-selection .actions{flex-wrap:wrap}
+#view-selection h2{font-size:17px}
+#view-selection .v32-small{font-size:12px}
+#selectionChoices{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,205px),1fr));gap:8px;max-height:180px;overflow:auto;margin:14px 0}
+#selectionChoices label{display:flex;gap:9px;align-items:center;padding:9px 11px;border:1px solid var(--line);border-radius:9px;font-size:13px;cursor:pointer}
+#selectionChoices label:has(:checked){border-color:#b6cffc;background:#f2f7ff;color:#214eae}
+#selectionChoices input{width:16px;height:16px;accent-color:var(--blue);flex:none;margin:0}
+#selectionChoices span{min-width:0}
+#selectionChoices small,#selectionTable small{display:block;color:#566d89;font-weight:400;margin-top:3px}
+#selectionTable table{table-layout:fixed;font-variant-numeric:tabular-nums;width:100%}
+#selectionTable th,#selectionTable td{padding:9px 12px;vertical-align:middle;white-space:normal;font-size:13px}
+#selectionTable th{color:#495e7c;background:#f4f7fc}
+#selectionTable th:first-child{position:sticky;left:0;width:106px;z-index:1}
+#selectionTable .leader{background:#eaf7f2;color:#086346}
+#selectionTable strong{font-size:18px;margin-right:6px}
+#selectionTable .unscored{color:#94530d;font-size:12px}
+#campaignProduct{max-width:100%}
+.campaign-fields{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,145px),1fr));gap:10px 16px;margin:14px 0}
+.campaign-fields label{font-size:12px;color:#425776}
+.campaign-fields input{display:block;margin-top:5px;height:36px;font-size:14px}
+#campaignResult table{font-variant-numeric:tabular-nums;min-width:345px}
+#campaignResult th,#campaignResult td{font-size:13px;color:#475d7e;white-space:normal;vertical-align:middle}
+#campaignResult td{text-align:right;font-weight:600;color:var(--ink)}
+#campaignResult tr:first-child td{font-size:17px;color:#215ac7;background:#f3f7ff}
+#campaignResult .loss{color:#a72039;background:#fff1f3;border-color:#ffc1cc;font-weight:600}
+@media(max-width:600px){#selectionTable th:first-child{width:78px}#selectionTable th,#selectionTable td{padding:8px}#campaignResult table{min-width:0}#campaignResult th,#campaignResult td{padding:8px 5px;font-size:12px}#campaignResult tr:first-child td{font-size:14px}}
 #healthSummary{padding:12px 14px;margin:14px 0 8px;background:#f5f8fe;border-radius:10px;font-size:13px}
 #healthSummary .v32-chips{margin:0}
 #healthIssues{max-height:380px;overflow:auto}
@@ -2403,9 +2575,45 @@ var V32_CSS=`:root{--v32line:#edf1f6}
 @media(max-width:780px){.formgrid{grid-template-columns:1fr}.v32-row{grid-template-columns:84px minmax(0,1fr) 64px}}
 @media print{.v32-cards{grid-template-columns:1fr}}`;
 var V32_VIEWS=`
+<section class="view" id="view-selection">
+  <div class="head">
+    <div><h1>选品对比与模拟</h1><p>比较候选商品的加权得分，再测算促销后的利润和销量门槛。</p></div>
+    <div class="actions"><select class="select" id="selectionSource" aria-label="选品数据来源"><option value="demo">演示数据</option><option value="imported">已导入</option></select><button class="btn outline" data-go="scoring">调整权重</button></div>
+  </div>
+  <section class="card box diagnosis" aria-labelledby="selectionTitle">
+    <div class="diag-head">
+      <div><h2 id="selectionTitle">候选商品评分卡</h2><span id="selectionCount"></span></div>
+      <div class="actions">
+        <button class="btn small ghost" id="selectionClear">清空选择</button>
+        <button class="btn small outline" id="selectionCopy">复制 Markdown</button>
+        <button class="btn small primary" id="selectionCsv">导出 CSV</button>
+      </div>
+    </div>
+    <div id="selectionChoices" role="group" aria-label="选择 2 至 5 件候选商品"></div>
+    <div id="selectionNotice" role="status"></div>
+    <div class="v32-scroll" id="selectionTable"></div>
+    <p class="v32-small" id="selectionRule"></p>
+    <details id="selectionPreview"><summary>预览对比摘要</summary><textarea class="v32-textarea" id="selectionMarkdown" aria-label="对比摘要 Markdown" readonly></textarea></details>
+  </section>
+  <section class="card box diagnosis" id="campaignPanel" aria-labelledby="campaignTitle">
+    <div class="diag-head">
+      <div><h2 id="campaignTitle">情景模拟</h2><span id="campaignBase"></span></div>
+      <div class="actions"><select class="select" id="campaignProduct" aria-label="模拟商品"></select><button class="btn small primary" id="campaignCopy">复制结果</button></div>
+    </div>
+    <div class="campaign-fields">
+      <label>降价幅度（%）<input class="v32-input" id="campaignDiscount" inputmode="decimal"></label>
+      <label>每件优惠券（<span id="couponCurrency"></span>）<input class="v32-input" id="campaignCoupon" inputmode="decimal"></label>
+      <label>整场广告费（<span id="adCurrency"></span>）<input class="v32-input" id="campaignSpend" inputmode="decimal"></label>
+      <label>广告后目标利润率（%）<input class="v32-input" id="campaignTarget" inputmode="decimal"></label>
+    </div>
+    <div id="campaignResult" aria-live="polite"></div>
+    <div class="v32-small">先按百分比降价，再减每件券额，折后价四舍五入到分。单件利润已扣采购、物流和佣金。整场广告费由售出件数均摊，按未舍入利润计算最低销量。目标利润率填 0 可测保本销量。</div>
+    <details id="campaignPreview"><summary>预览可复制结果</summary><textarea class="v32-textarea" id="campaignText" aria-label="情景模拟结果" readonly></textarea></details>
+  </section>
+</section>
 <section class="view" id="view-penetrate">
   <div class="head"><div><h1>五维穿透卡</h1><p>需求信号 · 竞争集中度 · 价格带分布 · 差评痛点 · 利润敏感度，加上风险合规标签。全部调用本地真实函数，演示与导入数据均在本机计算。</p></div>
-    <div class="actions"><select class="select" id="pnProduct" aria-label="选择商品"></select></div></div>
+    <div class="actions"><button class="btn outline" id="pnCompare" data-go="selection">选品对比与模拟</button><select class="select" id="pnProduct" aria-label="选择商品"></select></div></div>
   <div class="notice">口径：竞争集中度 = 前 10 竞品销售额 ÷ 全部竞品销售额（无销售额字段时以销量近似）；仅统计与所选商品同市场的竞品，不足 10 条或任意一条缺销量时显示“—”，不补 0。当前数据来源：<b id="pnSource"></b></div>
   <section class="card box diagnosis" id="pnDiagnosis" hidden>
     <div class="diag-head">
@@ -2600,6 +2808,130 @@ async function copyMarkdown(read,preview,field,message){
     toast("浏览器未允许自动复制，已选中报告，请手动复制")
   }
 }
+// 对比选择和模拟参数只在当前页面使用，不写入备份或工具存档。
+var selectionBucket,selectionIds=new Set(),campaignKey;
+function renderSelection(){
+  var list=b().products,reset=selectionBucket!==b(),picker=$("#campaignProduct");
+  if(reset){
+    selectionBucket=b();selectionIds=new Set(list.slice(0,3).map(p=>p.id));campaignKey=null
+  }else selectionIds=new Set(list.filter(p=>selectionIds.has(p.id)).map(p=>p.id));
+  $("#selectionSource").value=state.activeSource;
+  var selected=!reset&&list.some(p=>p.id===picker.value)?picker.value:list[0]?.id;
+  picker.innerHTML=list.map(p=>'<option value="'+esc(p.id)+'">'+esc(p.name+" · "+p.id)+'</option>').join("");
+  picker.disabled=!list.length;picker.value=selected||"";
+  renderSelectionChoices();renderComparison();renderCampaign()
+}
+function renderSelectionChoices(){
+  $("#selectionChoices").innerHTML=b().products.map(function(p,i){
+    return '<label><input type="checkbox" value="'+esc(i)+'"'+(selectionIds.has(p.id)?" checked":"")+'><span>'+esc(p.name)+
+      '<small>'+esc(p.id+" · "+(p.marketId||"市场待补"))+'</small></span></label>'
+  }).join("")
+}
+function comparisonTable(result){
+  var rows=result.rows,w=result.weights;
+  function line(label,cell){
+    return '<tr><th scope="row">'+esc(label)+'</th>'+rows.map(row=>'<td>'+cell(row)+'</td>').join("")+'</tr>'
+  }
+  var head=rows.map(function(row){
+    return '<th scope="col">'+esc(row.name)+'<small>'+esc(row.productId+" · "+(row.marketId||"市场待补"))+'</small></th>'
+  }).join("");
+  var ranks=rows.map(function(row){
+    if(row.rank===null)return '<td class="unscored">'+esc(COMPARE_MISSING)+'<small>'+esc("待补 "+row.missing.join("、"))+'</small></td>';
+    return '<td'+(row.rank===1?' class="leader"':'')+'><strong>'+esc(row.score)+'</strong>'+esc(row.grade)+'<small>'+esc("第 "+row.rank+" 名")+'</small></td>'
+  }).join("");
+  var axes=COMPARE_AXES.map(function(axis){
+    return line(axis.label+" "+w[axis.key]+"%",function(row){
+      var score=row.dims[axis.key];
+      return score===null?'<span class="unscored">'+esc(COMPARE_MISSING)+'</span>':
+        '<b>'+esc(score)+' 分</b><small>'+esc(axis.metric+" "+comparisonMetric(row,axis.key))+'</small>'
+    })
+  }).join("");
+  var buttons=line("促销测算",row=>'<button class="btn small outline" data-simulate="'+esc(row.productId)+'">模拟此商品</button>');
+  return '<table class="v32-table" aria-label="候选商品横向对比" style="min-width:'+esc(106+rows.length*150)+'px"><thead><tr><th scope="col">指标</th>'+head+
+    '</tr></thead><tbody><tr><th scope="row">加权总分</th>'+ranks+'</tr>'+axes+buttons+'</tbody></table>'
+}
+function currentComparison(){
+  return compareSelectionCandidates(state,Array.from(selectionIds))
+}
+function renderComparison(){
+  var result=currentComparison(),messages=result.errors.concat(result.warnings);
+  $("#selectionCount").textContent=source()+" · 已选 "+selectionIds.size+" / 5 件";
+  $("#selectionNotice").innerHTML=messages.length?'<div class="notice warn">'+messages.map(esc).join("<br>")+'</div>':"";
+  $("#selectionRule").textContent=result.ok?result.rule:"";
+  $("#selectionTable").innerHTML=result.ok?comparisonTable(result):"";
+  $("#selectionCopy").disabled=$("#selectionCsv").disabled=$("#selectionPreview").hidden=!result.ok;
+  $("#selectionMarkdown").value=result.markdown
+}
+function campaignReport(r){
+  // 金额单元格保留数字，屏幕随金额显示币种，复制时在标题下统一标明币种。
+  var pct=n=>n===null?"—":r2(n*100)+"%";
+  var rows=[
+    ["折后价",r.discountedPrice,"最低销量",r.minUnits===null?"无法达标":r.minUnits+" 件"],
+    ["广告前单件利润",r.netProfit,"广告前利润率",pct(r.netMargin)],
+    ["保本价",r.breakEvenPrice,"广告前目标价",r.targetPrice],
+    ["保本 ROAS",String(r.breakEvenRoas??"无有限解"),"保本 ACOS",r.breakEvenAcos===null?"无可用预算":r.breakEvenAcos+"%"],
+    ["达标时单件利润",r.afterAdProfit,"达标时利润率",pct(r.afterAdMargin)]
+  ];
+  var text=["# 情景模拟 · "+r.source,markdownText(r.name)+" · "+markdownText(r.productId),
+    "金额单位 "+markdownText(r.currency)+" · 原价 "+r.originalPrice+" · 降价 "+r.discountPct+"% · 每件券额 "+r.coupon,
+    "整场广告费 "+r.adSpend+" · 广告后目标利润率 "+r.targetMarginPct+"%"];
+  for(var warning of r.warnings)text.push("警示 · "+markdownText(warning));
+  var table=rows.map(function(row){
+    text.push(row[0]+" "+(row[1]??"—")+" · "+row[2]+" "+(row[3]??"—"));
+    return "<tr>"+row.map(function(value,i){
+      if(i%2===0)return "<th>"+esc(value)+"</th>";
+      return "<td>"+esc(typeof value==="number"?value+" "+r.currency:value??"—")+"</td>"
+    }).join("")+"</tr>"
+  }).join("");
+  return{table:'<div class="v32-scroll"><table class="v32-table" aria-label="情景模拟结果"><tbody>'+table+'</tbody></table></div>',text:text.join("\n")}
+}
+function renderCampaign(){
+  var id=$("#campaignProduct").value,p=b().products.find(item=>item.id===id),currency=p&&mkt(p.marketId)?.currency;
+  var key=JSON.stringify([id,currency]);
+  if(campaignKey!==key){
+    campaignKey=key;
+    $("#campaignDiscount").value="10";$("#campaignCoupon").value="0";
+    $("#campaignSpend").value="100";$("#campaignTarget").value="20"
+  }
+  $("#campaignBase").textContent=p?source()+" · 原价 "+(currency&&p.price>0?p.price+" "+currency:"待补"):"当前来源暂无商品";
+  $("#couponCurrency").textContent=$("#adCurrency").textContent=currency||"市场币";
+  var result=simulateCampaign(state,id,{discountPct:$("#campaignDiscount").value,coupon:$("#campaignCoupon").value,
+    adSpend:$("#campaignSpend").value,targetMarginPct:$("#campaignTarget").value});
+  var report=result.ok?campaignReport(result):{table:"",text:""};
+  var notices=!p?["请先在「商品与利润」添加商品。"]:result.ok?result.warnings:result.errors;
+  var alert=notices.length?'<div role="alert" class="notice warn'+(result.belowBreakEven?' loss':'')+'">'+notices.map(esc).join("<br>")+'</div>':"";
+  $("#campaignResult").innerHTML=alert+report.table;
+  $("#campaignText").value=report.text;
+  $("#campaignCopy").disabled=$("#campaignPreview").hidden=!result.ok
+}
+function bindSelection(){
+  $("#pnCompare").addEventListener("click",function(){
+    if(!selectedProduct())return;
+    if(!selectionIds.has(pnSelected)&&selectionIds.size<5){
+      selectionIds.add(pnSelected);renderSelectionChoices();renderComparison()
+    }
+    $("#campaignProduct").value=pnSelected;renderCampaign()
+  });
+  $("#selectionSource").onchange=function(){switchDataSource(this.value)};
+  $("#selectionChoices").onchange=function(event){
+    var input=event.target,p=b().products[input.value];if(!p)return;
+    if(input.checked&&selectionIds.size>=5){input.checked=false;toast("最多选择 5 件商品，请先取消一件");return}
+    if(input.checked)selectionIds.add(p.id);else selectionIds.delete(p.id);
+    renderComparison()
+  };
+  $("#selectionClear").onclick=function(){selectionIds.clear();renderSelectionChoices();renderComparison()};
+  $("#selectionCsv").onclick=function(){
+    var result=currentComparison();if(result.ok)download("crossborder-comparison-"+day()+".csv",result.csv,"text/csv;charset=utf-8")
+  };
+  $("#selectionCopy").onclick=function(){return copyMarkdown(()=>$("#selectionMarkdown").value,"#selectionPreview","#selectionMarkdown","对比摘要已复制")};
+  $("#selectionTable").onclick=function(event){
+    var id=event.target.dataset.simulate;if(!id)return;
+    var picker=$("#campaignProduct");picker.value=id;renderCampaign();picker.focus()
+  };
+  $("#campaignProduct").onchange=renderCampaign;
+  for(var field of ["Discount","Coupon","Spend","Target"])$("#campaign"+field).oninput=renderCampaign;
+  $("#campaignCopy").onclick=function(){return copyMarkdown(()=>$("#campaignText").value,"#campaignPreview","#campaignText","模拟结果已复制")}
+}
 function renderPenetrate(){
   if(!tools)return;
   var x=b(),ps=x.products,sel=$("#pnProduct");
@@ -2782,6 +3114,7 @@ function renderSettings(){
 }
 function bindV32(){
   bindDiagnosis();
+  bindSelection();
   bindDataHealth();
   $("#pnProduct").onchange=function(){pnSelected=this.value;renderPenetrate();renderReports()};
   $("#pnReview").oninput=function(){if(pnSelected)setPenetrateInput(tools,state.activeSource,pnSelected,{reviewText:this.value});renderPenetrate()};
@@ -2847,7 +3180,7 @@ function bindV32(){
 function renderV32(){if(!tools)return;renderPenetrate();renderMatrix();renderTitleOpt(true);renderAds(true);renderSourcing()}
 function initV32(){
   tools=loadTools();pnSelected=tools.penetrate.productId;
-  document.getElementById("nav").insertAdjacentHTML("beforeend",'<button data-view="penetrate">◉ 五维穿透卡</button><button data-view="matrix">▦ 竞品矩阵</button><button data-view="titleopt">✎ 标题优化</button><button data-view="ads">◔ 广告估算</button><button data-view="sourcing">⇄ 货源比价</button><button data-view="settings">⚙ 规则与设置</button>');
+  document.getElementById("nav").insertAdjacentHTML("beforeend",'<button data-view="penetrate">◉ 五维穿透卡</button><button data-view="selection">▤ 选品对比与模拟</button><button data-view="matrix">▦ 竞品矩阵</button><button data-view="titleopt">✎ 标题优化</button><button data-view="ads">◔ 广告估算</button><button data-view="sourcing">⇄ 货源比价</button><button data-view="settings">⚙ 规则与设置</button>');
   document.querySelector(".wrap").insertAdjacentHTML("beforeend",V32_VIEWS);
   document.head.insertAdjacentHTML("beforeend","<style>"+V32_CSS+"</style>");
   document.querySelector("#view-reports .actions").insertAdjacentHTML("beforeend",'<button class="btn outline" id="exportSelectionHtml">选品报告 HTML</button><button class="btn outline" id="exportSelectionCsv">选品报告 CSV</button>');

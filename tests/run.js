@@ -2228,4 +2228,256 @@ t("H18 不可序列化的快照计数不打断后续来源检查",()=>{
   assert.deepStrictEqual(healthCodes(s),["SNAPSHOT_FORMAT","COUNT_INVALID","CURRENCY_MISSING"]);
   assert.strictEqual(b.snapshots[0].sales,9007199254740992n);
 });
+
+// v3.6 选品对比与模拟，使用生产接口、页面事件和下载接收器。
+function choiceState(){
+  const s=c.defaultState();
+  s.markets=[{...m,name:"本地市场"}];
+  s.sources.demo.products=[
+    {...pricingItem,id:"A",name:"收纳箱",source:"demo"},
+    {...pricingItem,id:"B",name:"滤杯",source:"demo",demandScore:60,competitorCount:2},
+    {...pricingItem,id:"C",name:"理线器",source:"demo",demandScore:80,competitorCount:20}
+  ];
+  return s
+}
+t("Q01 原始指标、维度分与加权排名",()=>{
+  const s=choiceState(),ids=["C","A","B"];
+  s.markets[0].baseShipping=8;s.markets[0].perKgFee=4;
+  const before=JSON.stringify(s),r=c.compareSelectionCandidates(s,ids);
+  assert(r.ok);assert.deepStrictEqual(Array.from(r.rows,x=>[x.productId,x.score,x.grade,x.rank]),[["A",87,"S",1],["B",78,"A",2],["C",59,"B",3]]);
+  const a=r.rows[0];
+  assert.deepStrictEqual([a.raw.demand,a.raw.competition,a.raw.logistics],[90,4,.1]);
+  assert.deepStrictEqual([a.dims.demand,a.dims.competition,a.dims.logistics],[90,80,90]);
+  assert.strictEqual(r.rows[2].dims.competition,0);assert.deepStrictEqual(ids,["C","A","B"]);
+  assert.strictEqual(JSON.stringify(s),before)
+});
+t("Q02 自定义权重改变排序且不写状态",()=>{
+  const s=choiceState(),w=Object.freeze({demand:0,competition:100,logistics:0}),before=JSON.stringify(s);
+  const r=c.compareSelectionCandidates(s,["A","B"],w);
+  assert.deepStrictEqual(Array.from(r.rows,x=>[x.productId,x.score]),[["B",90],["A",80]]);
+  assert.match(r.markdown,/竞争 100%/);assert.strictEqual(JSON.stringify(s),before);
+  for(const bad of [{...w,competition:99},{...w,competition:"0x64"},null]){
+    const q=c.compareSelectionCandidates(s,["A","B"],bad);
+    assert(!q.ok&&q.errors.some(x=>x.includes("权重")));assert.strictEqual(q.rows.length,0)
+  }
+});
+t("Q03 舍入同分按 ID 并列跳号",()=>{
+  const s=choiceState(),p=s.sources.demo.products;
+  Object.assign(p[1],{demandScore:90.01,competitorCount:4});
+  const r=c.compareSelectionCandidates(s,["B","C","A"]);
+  assert.deepStrictEqual(Array.from(r.rows,x=>[x.productId,x.rank,x.score]),[["A",1,90],["B",1,90],["C",3,62]]);
+  assert.match(r.markdown,/并列.*跳号.*商品 ID/)
+});
+t("Q04 缺维度停算，真实零分保留",()=>{
+  const s=choiceState(),[a,b]=s.sources.demo.products;
+  a.weightKg=null;b.demandScore=null;b.competitorCount="1.2";
+  const r=c.compareSelectionCandidates(s,["B","A","C"]),[first,second,last]=r.rows;
+  assert.deepStrictEqual([first.productId,first.rank,first.dims.competition,first.score],["C",1,0,62]);
+  assert.deepStrictEqual([second.dims.logistics,second.dims.demand,second.score,second.rank,second.grade],[null,90,null,null,null]);
+  assert.deepStrictEqual([last.raw.demand,last.dims.competition,last.dims.logistics,last.rank],[null,null,100,null]);
+  assert.match(r.markdown,/物流成本占比 未评分（数据不足）/);assert.match(r.csv,/未评分（数据不足）/);
+  assert.match(r.markdown,/不计总分和排名/)
+});
+t("Q05 空选择、单件和空白 ID 拒绝",()=>{
+  for(const ids of [[],undefined,null,"A",["A"],[" ","A"]]){
+    const r=c.compareSelectionCandidates(choiceState(),ids);
+    assert(!r.ok);assert.match(r.errors.join(""),/2 至 5/);
+    assert.deepStrictEqual([r.rows.length,r.csv,r.markdown],[0,"",""]);
+    if(Array.isArray(ids)&&ids.length===2)assert.match(r.warnings.join(""),/ID 不能为空/)
+  }
+});
+t("Q06 重复与不存在的 ID 提示且不占名额",()=>{
+  const s=choiceState();
+  s.sources.imported.products=[{...pricingItem,id:"D"}];
+  const r=c.compareSelectionCandidates(s,["A","D","A","B"]);
+  assert.deepStrictEqual(Array.from(r.rows,x=>x.productId),["A","B"]);
+  assert.match(r.warnings.join(" "),/不存在商品 D.*重复商品 ID A/);
+  const short=c.compareSelectionCandidates(s,["A","A","D"]);
+  assert(!short.ok&&short.warnings.length===2);
+  s.sources.demo.products.push({...pricingItem,id:"A"});
+  const conflict=c.compareSelectionCandidates(s,["A","B"]);
+  assert(!conflict.ok);assert.match(conflict.warnings.join(""),/ID 重复/)
+});
+t("Q07 超限只取前五件有效商品",()=>{
+  const s=choiceState();
+  for(const id of ["D","E","F"])s.sources.demo.products.push({...pricingItem,id});
+  const r=c.compareSelectionCandidates(s,["无","C","C","B","D","E","F","A"]);
+  assert.deepStrictEqual(Array.from(r.rows,x=>x.productId).sort(),["B","C","D","E","F"]);
+  assert.match(r.warnings.join(""),/截取前 5/);assert.strictEqual(c.parseCsv(r.csv).rows.length,6)
+});
+t("Q08 CSV 名称、编号和市场防公式注入",()=>{
+  const s=choiceState(),[a,b]=s.sources.demo.products;
+  a.name=' =1+"2"\n换行';a.id="@公式";b.name="-2";b.id="+3";
+  a.marketId=s.markets[0].id="=m";b.marketId="=m";
+  const r=c.compareSelectionCandidates(s,[b.id,a.id]),parsed=c.parseCsv(r.csv);
+  assert.strictEqual(parsed.errors.length,0);assert.strictEqual(parsed.rows.length,3);
+  assert.deepStrictEqual(Array.from(parsed.rows[1].slice(2,5)),["'@公式","'"+a.name,"'=m"]);
+  assert.deepStrictEqual(Array.from(parsed.rows[2].slice(2,4)),["'+3","'-2"]);
+  for(const field of [a.id,a.name,b.id,b.name,a.marketId])assert(r.csv.includes(c.csvSafeCell(field)))
+});
+t("Q09 Markdown 压平换行并转义商品和提示",()=>{
+  const s=choiceState(),a=s.sources.demo.products[0];
+  a.name="箱|子\r\n# [图](x) <b>";a.id="编号|[1]";
+  const r=c.compareSelectionCandidates(s,[a.id,"B","<i>\u2028# [伪]"]);
+  assert(r.markdown.includes("箱\\|子 \\# \\[图\\]\\(x\\) &lt;b&gt;"));
+  assert(r.markdown.includes("编号\\|\\[1\\]"));assert(r.markdown.includes("&lt;i&gt; \\# \\[伪\\]"));
+  assert.doesNotMatch(r.markdown,/[<\r\u2028]|(?<!\\)[|\[]/);
+  assert.strictEqual(r.markdown.split("\n").filter(x=>x.startsWith("#")).length,1)
+});
+const campaignInput=Object.freeze({discountPct:10,coupon:10,adSpend:100,targetMarginPct:10});
+function campaignError(s,id,params,pattern){
+  const r=c.simulateCampaign(s,id,params);
+  assert.strictEqual(r.ok,false);assert.match(r.errors.join(" "),pattern);
+  assert.deepStrictEqual(Object.keys(r).sort(),["errors","ok","warnings"])
+}
+t("G01 折后利润、广告门槛和达标销量",()=>{
+  const s=choiceState(),before=JSON.stringify(s),r=c.simulateCampaign(s,"A",campaignInput);
+  assert(r.ok&&r.warnings.length===0);
+  assert.deepStrictEqual([r.discountedPrice,r.netProfit,r.netMargin,r.breakEvenPrice,r.targetPrice],[80,12,.15,66.67,75]);
+  assert.deepStrictEqual([r.breakEvenRoas,r.breakEvenAcos,r.minUnits,r.afterAdProfit,r.afterAdMargin],[6.67,15,25,8,.1]);
+  const ad=c.estimateAds({price:80,grossMargin:.15,ctr:.05,cvr:.1,cpc:1});
+  assert.strictEqual(r.breakEvenRoas,ad.breakEvenRoas);assert.strictEqual(r.breakEvenAcos,ad.breakEvenAcos);
+  assert.strictEqual(JSON.stringify(s),before)
+});
+t("G02 降价边界、非数值与非有限值拒绝",()=>{
+  const s=choiceState();
+  for(const discountPct of [0,100,-1,101,"","折扣",NaN,Infinity,-Infinity,"0x10",null,true,[],undefined]){
+    campaignError(s,"A",{...campaignInput,discountPct},/降价/)
+  }
+  campaignError(s,"A",{},/降价/);campaignError(s,"A",null,/参数/)
+});
+t("G03 券额、广告费与利润率严格校验",()=>{
+  const s=choiceState();
+  for(const [key,pattern] of [["coupon",/券/],["adSpend",/广告/],["targetMarginPct",/利润率/]]){
+    for(const value of [-.1,NaN,Infinity,"NaN","1e-500"," ","0b01",false,null,{}])campaignError(s,"A",{...campaignInput,[key]:value},pattern)
+  }
+  campaignError(s,"A",{...campaignInput,targetMarginPct:100},/利润率/);
+  campaignError(s,"A",{...campaignInput,adSpend:c.MAX_SAFE_PRICE+1},/广告/);
+  campaignError(s,"A",{...campaignInput,coupon:90},/折后价/);
+  campaignError(s,"A",{...campaignInput,coupon:100},/折后价/)
+});
+t("G04 未知商品、缺成本与市场冲突拒算",()=>{
+  const s=choiceState();
+  campaignError(s,"",campaignInput,/ID 不能为空/);campaignError(s,"D",campaignInput,/不存在/);
+  s.sources.demo.products[0].purchasePrice=null;
+  campaignError(s,"A",campaignInput,/采购价/);
+  s.markets.push({...m,id:" T "});campaignError(s,"B",campaignInput,/市场/)
+});
+t("G05 低于保本价警示且无虚假广告指标",()=>{
+  const r=c.simulateCampaign(choiceState(),"A",{discountPct:40,adSpend:10});
+  assert(r.ok&&r.belowBreakEven);assert.match(r.warnings.join(""),/低于保本价 66\.67/);
+  assert.deepStrictEqual([r.discountedPrice,r.netProfit,r.netMargin,r.breakEvenRoas,r.breakEvenAcos],[60,-6,-.1,null,null]);
+  assert.deepStrictEqual([r.minUnits,r.afterAdProfit,r.afterAdMargin],[null,null,null]);
+  assert.match(r.gap,/6\.67/)
+});
+t("G06 恰好保本与零广告费",()=>{
+  const s=choiceState();s.sources.demo.products[0].purchasePrice=60;
+  const r=c.simulateCampaign(s,"A",{discountPct:"20",adSpend:"1"});
+  assert.deepStrictEqual([r.belowBreakEven,r.breakEvenRoas,r.breakEvenAcos,r.netProfit,r.minUnits],[false,null,0,0,null]);
+  assert.match(r.warnings.join(""),/恰好保本/);
+  const noAds=c.simulateCampaign(s,"A",{discountPct:20});
+  assert.deepStrictEqual([noAds.minUnits,noAds.afterAdProfit,noAds.afterAdMargin],[1,0,0])
+});
+t("G07 临界目标无广告余额与目标价不可达",()=>{
+  const s=choiceState(),r=c.simulateCampaign(s,"A",{...campaignInput,targetMarginPct:15});
+  assert.deepStrictEqual([r.targetPrice,r.minUnits],[80,null]);assert.match(r.gap,/无余额/);
+  const high=c.simulateCampaign(s,"A",{...campaignInput,targetMarginPct:90});
+  assert.deepStrictEqual([high.targetPrice,high.minUnits],[null,null]);assert.match(high.gap,/不可达/)
+});
+t("G08 销量向上取整且前一件未达标",()=>{
+  const r=c.simulateCampaign(choiceState(),"A",{...campaignInput,adSpend:"100.01"});
+  assert.strictEqual(r.minUnits,26);assert(r.afterAdMargin>.1);
+  assert((r.netProfit*(r.minUnits-1)-100.01)<8*(r.minUnits-1));
+  assert.strictEqual(r.afterAdProfit,8.15)
+});
+t("G09 分以下利润按未舍入值计算销量和盈亏",()=>{
+  const s=choiceState(),p=s.sources.demo.products[0];
+  Object.assign(p,{price:1.25,purchasePrice:.899});s.markets[0].exchangeRate=1;
+  const r=c.simulateCampaign(s,"A",{discountPct:20,adSpend:.1});
+  assert.deepStrictEqual([r.netProfit,r.netMargin,r.minUnits,r.afterAdMargin],[0,.001,100,0]);
+  p.purchasePrice=.901;
+  const loss=c.simulateCampaign(s,"A",{discountPct:20,adSpend:.1});
+  assert.deepStrictEqual([loss.netProfit,loss.belowBreakEven,loss.breakEvenPrice,loss.minUnits],[0,true,1.01,null])
+});
+t("G10 反向汇率、半分进位与目标价同源",()=>{
+  const s=choiceState(),p=s.sources.demo.products[0];
+  Object.assign(s.markets[0],{exchangeDirection:"LOCAL_TO_CNY",exchangeRate:3});
+  Object.assign(p,{price:100.01,purchasePrice:50});
+  const r=c.simulateCampaign(s,"A",{discountPct:50,coupon:1,targetMarginPct:20,adSpend:20});
+  const pr=c.calculateProfit({...p,price:49.01,market:s.markets[0]});
+  assert.deepStrictEqual([r.discountedPrice,r.targetPrice,r.breakEvenPrice,r.netProfit,r.minUnits],[49.01,23.81,18.52,27.44,2]);
+  assert.strictEqual(r.targetPrice,pr.targets[20]);assert.strictEqual(r.netMargin,pr.netMargin)
+});
+t("V01 评分卡安全渲染、勾选、复制与下载",()=>{
+  const s=choiceState();s.sources.demo.products[0].name="=箱|[1]<b>";
+  let copied="";
+  const {element:el,downloads,storage}=reviewPage(s,undefined,undefined,{navigator:{clipboard:{writeText(text){copied=text}}}});
+  const table=el("#selectionTable"),choices=el("#selectionChoices"),count=storage.writes.length;
+  assert.match(el(".wrap").innerHTML,/data-go="selection"/);
+  assert.match(table.innerHTML,/箱\|\[1\]&lt;b&gt;/);assert.doesNotMatch(choices.innerHTML,/箱\|\[1\]<b>/);
+  choices.onchange({target:{value:"2",checked:false}});
+  el("#selectionCopy").onclick();el("#selectionCsv").onclick();
+  const expected=c.compareSelectionCandidates(s,["A","B"]);
+  assert.strictEqual(copied,expected.markdown);assert.strictEqual(downloads[0].text,expected.csv);
+  el("#selectionClear").onclick();assert.strictEqual(table.innerHTML,"");assert.strictEqual(el("#selectionCopy").disabled,true);
+  el("#selectionCsv").onclick();assert.strictEqual(downloads.length,1);assert.strictEqual(el("#selectionMarkdown").value,"");
+  assert.strictEqual(storage.writes.length,count)
+});
+t("V02 模拟联动、亏损警示与无效输入清屏",()=>{
+  const s=choiceState();s.sources.demo.products[1].name='滤杯<img>';
+  const {element:el}=reviewPage(s),panel=el("#campaignResult"),picker=el("#campaignProduct");
+  picker.focus=()=>{};el("#selectionTable").onclick({target:{dataset:{simulate:"B"}}});
+  assert.strictEqual(picker.value,"B");assert.match(picker.innerHTML,/滤杯&lt;img&gt;/);
+  const coupon=el("#campaignCoupon"),target=el("#campaignTarget"),discount=el("#campaignDiscount");
+  coupon.value="10";target.value="10";target.oninput();
+  assert.match(panel.innerHTML,/80 CNY.*25 件/);assert.match(el("#campaignText").value,/滤杯&lt;img&gt;/);
+  discount.value="30";discount.oninput();assert.match(panel.innerHTML,/role="alert".*loss.*低于保本价 66\.67/);
+  discount.value="0";discount.oninput();
+  assert.match(panel.innerHTML,/降价百分比/);assert.doesNotMatch(panel.innerHTML,/table|66\.67/);
+  assert.strictEqual(el("#campaignText").value,"");assert.strictEqual(el("#campaignCopy").disabled,true)
+});
+t("V03 复制回退选中全文与切换来源清空旧结果",()=>{
+  const {element:el}=reviewPage(choiceState());
+  for(const [button,preview,area,heading] of [
+    ["#campaignCopy","#campaignPreview","#campaignText",/^# 情景模拟/],
+    ["#selectionCopy","#selectionPreview","#selectionMarkdown",/^# 选品对比/]
+  ]){
+    const field=el(area);let selected="";
+    field.focus=()=>{};field.select=()=>{selected=field.value};el(button).onclick();
+    assert(el(preview).open);assert.match(selected,heading);assert.strictEqual(selected,field.value)
+  }
+  const source=el("#selectionSource");source.value="imported";source.onchange();
+  assert.strictEqual(el("#selectionTable").innerHTML,"");assert.strictEqual(el("#campaignText").value,"");
+  assert.strictEqual(el("#selectionMarkdown").value,"");assert.match(el("#campaignResult").innerHTML,/添加商品/);
+  assert(el("#campaignCopy").disabled&&el("#selectionCsv").disabled)
+});
+t("V04 模拟复制与警示中的币种转义",()=>{
+  const s=choiceState();s.markets[0].currency="<a>|[x]";
+  let copied="";
+  const {element:el}=reviewPage(s,undefined,undefined,{navigator:{clipboard:{writeText(text){copied=text}}}});
+  const input=el("#campaignDiscount");input.value="40";input.oninput();el("#campaignCopy").onclick();
+  const panel=el("#campaignResult").innerHTML;
+  assert.match(panel,/低于保本价 66\.67 &lt;A&gt;\|\[X\]/);assert.doesNotMatch(panel,/<a>/i);
+  assert.strictEqual(copied,el("#campaignText").value);
+  assert(copied.includes("金额单位 &lt;A&gt;\\|\\[X\\]"));assert.match(copied,/警示 · 折后价低于保本价/);
+  assert.doesNotMatch(copied,/[<\r]|(?<!\\)[|\[]/)
+});
+t("V05 最多勾选五件，应用权重后保留选择并重排",()=>{
+  const s=choiceState();
+  for(const id of ["D","E","F"])s.sources.demo.products.push({...s.sources.demo.products[0],id});
+  const {element:el}=reviewPage(s);
+  function check(index){
+    const target={value:String(index),checked:true};
+    el("#selectionChoices").onchange({target});return target.checked
+  }
+  assert(check(3)&&check(4));assert.strictEqual(check(5),false);
+  assert.match(el("#toast").textContent,/最多选择 5 件/);
+  el("#weightDemand").value="0";el("#weightCompetition").value="100";el("#weightLogistics").value="0";
+  el("#applyWeights").onclick();
+  assert.match(el("#selectionCount").textContent,/已选 5/);
+  const table=el("#selectionTable").innerHTML;
+  assert.strictEqual((table.match(/data-simulate=/g)||[]).length,5);
+  assert.match(table,/竞争 100%/);assert.match(table,/data-simulate="B".*data-simulate="A"/);
+  assert.doesNotMatch(table,/data-simulate="F"/)
+});
 console.log("TOTAL PASS "+pass);if(process.exitCode)process.exit(process.exitCode);
