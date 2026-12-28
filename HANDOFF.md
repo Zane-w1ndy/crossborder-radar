@@ -1,5 +1,38 @@
 # HANDOFF
 
+## v3.4 选品诊断 · 2026-12-28
+
+### 当前进度
+
+本地工作区已完成三项功能和 17 个新增测试。基线 HEAD 为 `fa57fe1`。在「五维穿透卡」选择商品后即可查看「选品诊断」。本轮按用户要求保留未提交工作区，没有发布和同步。
+
+### 已改文件清单
+
+- `dist/index.html` 新增 `competitorPriceBands`、`profitSensitivityMatrix`、`sensitivityMatrixCsv`、`buildDiagnosisMarkdown`，从 `window.__ecCore` 导出。面板从第 2202 行起，控件绑定从第 2356 行起。
+- `tests/run.js` 在原计数输出前增加 M1–M6、B1–B4、D1–D4、U1–U3。原断言和结果输出不变。
+- `README.md`、`VERSIONS.md` 和 `HANDOFF.md` 记录使用方法、计算选择和验证情况。
+
+### 验证结果与真实输出
+
+- `node tests/run.js` 基线 `TOTAL PASS 150`，本轮 `old=150 added=17 rc=0`、`TOTAL PASS 167`、`node tests/run.js rc=0`。与 HEAD 比对输出 `original assertions and runner unchanged true`。
+- 售价 100、采购 50、汇率 1.2、佣金 10%、物流为零时，运行输出 `matrix 6 5`，首格 `netProfit: 27, netMargin: 0.3, marginPct: 30`，`csv rows 31`（含表头）。
+- 混合样本排除 2 条后，同组 4 条得到最低 40、P25 55、中位数 70、P75 85、最高 100。报告输出「高于 P75，分位 87.5%」「单件利润 · 30 CNY」「保本价 · 66.67 CNY」「广告保本 ACOS · 30%」。
+- 第二轮验收增加可选的 costLevels=3，直接计算三档采购价，保留页面默认五档和原有导出范围。实测 6×3 首行利润为 0、-9、-18，首尾对角保本。USD 60、70、90 的 P25、P50、P75 为 65、70、80，售价 100 位于第 100 百分位，高于 P75。同市场错币和缺币种记录共排除 2 条。恶意标题转义与缺项分支已用页面 vm 验证。
+- 页面替身运行了控件操作。生产脚本生成的面板经 HTML 解析输出 `HTML balanced; unique ids 11 controls 5 groups 2 rows 6 cells 30 external tags 0`。两份代码文件均为 CRLF、无 BOM。
+- Chrome 无头渲染遇到 GPU 错误和超时，浏览器工具返回 `The browser access host is unavailable`。本地 HTTP 请求返回 `EACCES connect`。桌面及窄屏实际视觉效果、系统剪贴板和真实下载落盘未验证。
+
+### 下一步清单
+
+- 在能打开浏览器的环境中双击 `dist/index.html`，查看窄屏表格横向滚动和固定行头，核对复制及下载行为。自动化测试已覆盖页面替身的导出内容、复制回退和切换来源清空。
+- 本轮不进行 Git 写操作或部署。后续发布由有授权的会话处理。
+
+### 关键约束
+
+- 单文件、本地演示数据、无外链。保留 v3 导入、备份、恢复校验和存储结构。
+- 售价默认 6 档保证 ±10% 和 4% 步长同时成立。每格复用现有定点利润函数，舍入前判定盈亏，避免细微亏损误判为保本。
+- 价格定位按明确的市场和币种隔离。旧卡保留兼容统计，新分组排除未标币种的旧记录。按最新记录计算 R-7 四分位数，售价分位按同价计半，避免并列全部算在一端。
+- 广告保本 ACOS 取当前商品广告前净利率，避免引用独立广告演示参数。诊断缺项显示「数据不足」。
+
 ## A-v3.2 独立复审修复 · 2026-12-28
 
 ### 当前进度

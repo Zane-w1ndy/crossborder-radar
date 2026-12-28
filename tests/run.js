@@ -1844,4 +1844,188 @@ t("R3-P2-03 仅确认后清除隔离原档，保留当前存档和恢复前备�
   assert.strictEqual(store.getItem(key),saved);assert.strictEqual(store.getItem(key+"-before-restore"),"previous");
   assert.doesNotMatch(reviewPage(undefined,undefined,store).element("#overviewConclusion").innerHTML,/下载隔离前存档/)
 });
+
+// v3.4：调用生产代码和现有页面替身，覆盖计算、导出和当前来源切换。
+const pricingItem=Object.freeze({...ruleCompleteProduct(),id:"S1",name:"收纳箱",marketId:m.id,purchasePrice:50,demandScore:90,competitorCount:4});
+function bandRows(prices,market=m.id,currency=m.currency){
+  return prices.map((price,i)=>({...comp,market,currency,price,productId:"C"+i}))
+}
+t("M1 默认 6×5 逐格对账",()=>{
+  const grid=c.profitSensitivityMatrix(pricingItem,m);
+  assert.strictEqual(grid.ok,true);
+  assert.deepStrictEqual(Array.from(grid.rows,r=>r.change),[-10,-6,-2,2,6,10]);
+  assert.deepStrictEqual(Array.from(grid.columns,x=>x.purchasePrice),[45,47.5,50,52.5,55]);
+  assert.deepStrictEqual(Array.from(grid.rows,r=>r.price),[90,94,98,102,106,110]);
+  assert.strictEqual(grid.rows[0].cells[0].netProfit,27);
+  assert.strictEqual(grid.rows[0].cells[0].marginPct,30);
+  assert.strictEqual(grid.rows[5].cells[4].netProfit,33);
+  for(const row of grid.rows){
+    assert.strictEqual(row.cells.length,5);
+    row.cells.forEach((cell,i)=>{
+      const pr=c.calculateProfit({...pricingItem,market:m,price:row.price,purchasePrice:grid.columns[i].purchasePrice});
+      assert.strictEqual(cell.netMargin,pr.netMargin);assert.strictEqual(cell.netProfit,pr.netProfit);
+    })
+  }
+});
+t("M2 自定义档位与反向汇率物流",()=>{
+  const market={...m,exchangeDirection:"LOCAL_TO_CNY",exchangeRate:2,baseShipping:4,perKgFee:2};
+  const grid=c.profitSensitivityMatrix(pricingItem,market,{priceLevels:3,priceStepPct:"2.5",costStepPct:1.25});
+  assert.deepStrictEqual(Array.from(grid.rows,r=>r.price),[97.5,100,102.5]);
+  assert.deepStrictEqual(Array.from(grid.columns,x=>x.purchasePrice),[48.75,49.375,50,50.625,51.25]);
+  assert.strictEqual(grid.rows[1].cells[2].netProfit,60);
+  assert.strictEqual(grid.rows[1].cells[2].marginPct,60);
+  assert.strictEqual(c.profitSensitivityMatrix(pricingItem,market,{priceLevels:11}).rows.length,11);
+});
+t("M3 分以下盈亏和精确保本",()=>{
+  const item={...pricingItem,price:.1,purchasePrice:.09},market={...m,exchangeRate:1};
+  const cells=c.profitSensitivityMatrix(item,market,{priceLevels:1,costStepPct:1}).rows[0].cells;
+  assert.deepStrictEqual(Array.from(cells,x=>x.netProfit),[0,0,0,0,0]);
+  assert.deepStrictEqual(Array.from(cells,x=>x.status),["盈利","盈利","保本","亏损","亏损"]);
+  assert.strictEqual(cells[3].marginPct,-.9);
+});
+t("M4 非法输入与溢出整表拒算",()=>{
+  for(const [p,market,options,code] of [
+    ...[0,-1,Infinity,NaN,"0x10","1e-500"].map(price=>[{price},{},{},"invalid_price"]),
+    ...[0,-1,null,"0x2",Infinity].map(exchangeRate=>[{}, {exchangeRate},{},"invalid_rate"]),
+    ...[0,2,12,13,3.5,"3.00000000000001",null].map(priceLevels=>[{},{},{priceLevels},"invalid_levels"]),
+    ...[{costStepPct:0},{priceStepPct:40},{priceStepPct:"0b10"},{costStepPct:51},{priceStepPct:Infinity}].map(o=>[{},{},o,"invalid_step"]),
+    [{purchasePrice:-1},{},{},"invalid_cost"],[{weightKg:null},{},{},"invalid_cost"],
+    [{},{commissionRate:1},{},"invalid_commission"],[{},{id:"other"},{},"missing_market"],
+    [{price:Number.MAX_VALUE},{},{},"invalid_step"],[{price:1e-305},{},{},"out_of_range"]
+  ]){
+    const r=c.profitSensitivityMatrix({...pricingItem,...p},{...m,...market},options);
+    assert.strictEqual(r.ok,false);assert.strictEqual(r.errorCode,code);assert(r.message);
+    assert.strictEqual(r.rows.length+r.columns.length,0);assert.strictEqual(c.sensitivityMatrixCsv(r),"");
+    assert.doesNotMatch(JSON.stringify(r),/NaN|Infinity/);
+  }
+});
+t("M5 矩阵 CSV 公式防护与负数",()=>{
+  const item={...pricingItem,id:" \t+7",name:'=SUM(1,2)\n"商品"',marketId:"-t",purchasePrice:100};
+  const csv=c.sensitivityMatrixCsv(c.profitSensitivityMatrix(item,{...m,id:"-t",currency:"@usd"}));
+  const parsed=c.parseCsv(csv);
+  assert.strictEqual(parsed.errors.length,0);assert.strictEqual(parsed.rows.length,31);
+  assert.deepStrictEqual(Array.from(parsed.rows[1].slice(0,4)),["' \t+7","'"+item.name,"'-t","'@USD"]);
+  assert.match(csv,/,-10,90,-10,90,-30,-27,"亏损"/);
+});
+t("M6 三档采购价的 6×3 矩阵与保本边界",()=>{
+  const item={...pricingItem,purchasePrice:75};
+  const grid=c.profitSensitivityMatrix(item,m,{costLevels:3,costStepPct:10});
+  assert.strictEqual(grid.rows.length,6);
+  assert.deepStrictEqual(Array.from(grid.columns,col=>col.purchasePrice),[67.5,75,82.5]);
+  assert.deepStrictEqual(Array.from(grid.rows,row=>row.cells.length),[3,3,3,3,3,3]);
+  assert.deepStrictEqual(Array.from(grid.rows[0].cells,x=>[x.netProfit,x.marginPct,x.status]),[[0,0,"保本"],[-9,-10,"亏损"],[-18,-20,"亏损"]]);
+  assert.deepStrictEqual(Array.from(grid.rows[5].cells,x=>x.status),["盈利","盈利","保本"]);
+  assert.strictEqual(c.parseCsv(c.sensitivityMatrixCsv(grid)).rows.length,19);
+  for(const costLevels of [0,2,4,7,"0x3",null])assert.strictEqual(c.profitSensitivityMatrix(item,m,{costLevels}).errorCode,"invalid_levels");
+});
+t("B1 四分位插值与边界定位",()=>{
+  const rows=bandRows([40,10,30,20]),before=JSON.stringify(rows);
+  for(const [price,rank,label] of [[10,12.5,"低于 P25"],[17.5,25,"带内"],[25,50,"带内"],[32.5,75,"带内"],[45,100,"高于 P75"]]){
+    const b=c.competitorPriceBands(rows,{...pricingItem,price},[m]).current;
+    assert.deepStrictEqual([b.count,b.min,b.p25,b.p50,b.p75,b.max],[4,10,17.5,25,32.5,40]);
+    assert.deepStrictEqual([b.percentile,b.position],[rank,label])
+  }
+  assert.strictEqual(JSON.stringify(rows),before);
+  const tiny=c.competitorPriceBands(bandRows([.001,.001]),{...pricingItem,price:.001},[m]).current;
+  assert.deepStrictEqual([tiny.p75,tiny.percentile,tiny.position],[.001,50,"带内"]);
+});
+t("B2 隔离错币缺币和冲突市场",()=>{
+  const [row]=bandRows([20]),legacy={...row,price:1000};
+  delete legacy.currency;
+  const rows=[{...row,market:" T ",currency:" cny "},{...row,currency:"EUR",price:900},legacy,
+    {...row,币种:"CNY",price:800},{...row,market:"other",price:7},{...row,market:"bad",price:5}];
+  const markets=[m,{...m,id:"other"},{...m,id:"bad"},{...m,id:" BAD ",currency:"EUR"}];
+  const r=c.competitorPriceBands(rows,pricingItem,markets);
+  assert.strictEqual(r.excluded,4);assert.strictEqual(r.groups.length,2);
+  assert.deepStrictEqual([r.current.market,r.current.currency,r.current.count,r.current.max],["t","CNY",1,20]);
+  const other=r.groups.find(g=>g.market==="other");
+  assert.deepStrictEqual([other.p50,other.position,other.percentile],[7,null,null]);
+  assert.strictEqual(c.competitorPriceBands(rows,{...pricingItem,currency:"EUR"},markets).current,null)
+});
+t("B3 最新采集去重与无效价排除",()=>{
+  const [a,b]=bandRows([12,15]),old="2026-03-01";
+  const r=c.competitorPriceBands([a,b,{...a,store:"同日后录",price:"18.6"},{...a,captureTime:old,price:1},
+    {...a,captureTime:"2026-02-30",price:500},{...b,price:"0x11"},{...b,captureTime:old,price:14}],pricingItem,[m]);
+  assert.deepStrictEqual([r.current.count,r.current.min,r.current.max],[1,18.6,18.6]);
+  assert.strictEqual(r.excluded,2)
+});
+t("B4 空组与缺售价不作定位",()=>{
+  for(const rows of [[],bandRows([null,-1,Infinity,"1e-500",0])]){
+    const r=c.competitorPriceBands(rows,pricingItem,[m]);
+    assert(!r.ok&&r.message);assert.strictEqual(r.current,null);assert.strictEqual(r.groups.length,0)
+  }
+  const r=c.competitorPriceBands(bandRows([12]),{...pricingItem,price:null},[m]);
+  assert.deepStrictEqual([r.current.p25,r.current.p75,r.current.percentile,r.current.position],[12,12,null,null]);
+  assert.strictEqual(c.competitorPriceBands(bandRows([12],"us","USD"),{marketId:"us",price:10},[]).current,null);
+});
+const diagnosisInput={product:pricingItem,markets:[m],weights:{demand:40,competition:30,logistics:30},
+  source:"演示数据",competitors:bandRows([40,60,80,100])};
+t("D1 双评分、利润、保本价与 ACOS",()=>{
+  const text=c.buildDiagnosisMarkdown(diagnosisInput);
+  for(const expected of ["规则评分 · 85 / 90","加权评分 · 90 / 100（S）","单件利润 · 30 CNY","保本价 · 66.67 CNY",
+    "广告保本 ACOS · 30%","P25 55 · 中位数 70 · P75 85","高于 P75，分位 87.5%","请核实溢价依据"])assert(text.includes(expected),expected);
+  assert.strictEqual(c.buildDiagnosisMarkdown({...diagnosisInput,weights:{demand:0,competition:100,logistics:0}}).includes("加权评分 · 80 / 100（A）"),true)
+});
+t("D2 亏损、低价和零预算风险",()=>{
+  const low=c.buildDiagnosisMarkdown({...diagnosisInput,product:{...pricingItem,price:50,riskLevel:"high"}});
+  assert.match(low,/单件利润 · -15 CNY/);assert.match(low,/低于 P25，请复核利润空间/);
+  assert.match(low,/已亏损，无可用预算/);assert.match(low,/标为高风险/);
+  const zero=c.buildDiagnosisMarkdown({...diagnosisInput,product:{...pricingItem,purchasePrice:75}});
+  assert.match(zero,/广告保本 ACOS · 0%/);assert.match(zero,/恰好保本/);
+});
+t("D3 缺失数据不补零",()=>{
+  const text=c.buildDiagnosisMarkdown({product:pricingItem,competitors:diagnosisInput.competitors});
+  for(const key of ["加权评分","规则评分","单件利润","保本价","广告保本 ACOS"])assert(text.includes(key+" · 数据不足"));
+  assert.match(text,/缺少同市场同币种/);assert.match(text,/市场参数缺失/);
+  assert.doesNotMatch(text,/NaN|Infinity|undefined|null|0%|0 CNY/);
+  const partial=c.buildDiagnosisMarkdown({...diagnosisInput,markets:[{...m,exchangeRate:"0x2"}]});
+  assert.match(partial,/单件利润 · 数据不足/);assert.match(partial,/高于 P75，分位 87.5%/);
+});
+t("D4 Markdown 动态字段转义",()=>{
+  const marketId="x|[t]",currency="<a>|[]",name="箱|子\r\n# 注入\n`代码` [图](x) <img> &lt; \\*";
+  const text=c.buildDiagnosisMarkdown({...diagnosisInput,source:"<b>\u2028## 伪标题",markets:[{...m,id:marketId,currency}],
+    product:{...pricingItem,marketId,name,id:"ID\n- [跳转]"}});
+  for(const value of ["箱\\|子 \\# 注入","\\`代码\\`","\\[图\\]\\(x\\)","&lt;img&gt; &amp;lt;","ID \\- \\[跳转\\]",
+    "&lt;b&gt; \\#\\# 伪标题","x\\|\\[t\\]","&lt;A&gt;\\|\\[\\]"])assert(text.includes(value),value);
+  assert.strictEqual(text.split("\n").filter(l=>l.startsWith("#")).length,4);
+  assert.doesNotMatch(text,/[<>\r\u2028]|(?<!\\)[|`\[]/);
+});
+t("U1 面板调步长、导出与非法值拦截",()=>{
+  const state=c.defaultState(),market={...m,name:"测试市场",currency:"<x>"};
+  state.markets.push(market);
+  state.sources.demo.products=[{...pricingItem,purchasePrice:75}];
+  state.sources.demo.competitors=bandRows([70,90,100],m.id,market.currency).concat(bandRows([200],"us","USD"),{...comp,market:m.id});
+  const {element,downloads}=reviewPage(state);
+  const bands=element("#pnBands").innerHTML,grid=element("#pnSensitivity");
+  assert.match(bands,/3 个竞品/);assert.match(bands,/高于 P75/);assert.match(bands,/us.*USD/);
+  assert.match(bands,/&lt;X&gt;/);assert.doesNotMatch(bands+grid.innerHTML,/<x>/i);
+  assert.match(grid.innerHTML,/class="loss".*亏损/);assert.match(grid.innerHTML,/class="even".*保本/);
+  const step=element("#pnPriceStep"),button=element("#pnExportMatrix");
+  step.value="0x2";step.oninput();assert.strictEqual(button.disabled,true);assert.match(grid.innerHTML,/步长/);
+  button.onclick();assert.strictEqual(downloads.length,0);
+  step.value="2";step.oninput();assert.strictEqual(button.disabled,false);
+  button.onclick();assert.match(downloads[0].name,/\.csv$/);
+  const csv=c.parseCsv(downloads[0].text);assert.strictEqual(csv.rows.length,31);
+  assert.deepStrictEqual(Array.from(csv.rows[1].slice(4,8)),["-5","95","-10","67.5"])
+});
+t("U2 Markdown 预览复制下载与来源切换",()=>{
+  const state=c.defaultState(),items=state.sources.demo.products;
+  let copied="";
+  const {element,downloads}=reviewPage(state,undefined,undefined,{navigator:{clipboard:{writeText(text){copied=text}}}});
+  const picker=element("#pnProduct"),preview=element("#pnPreview"),report=element("#pnMarkdown");
+  preview.open=true;preview.ontoggle();assert(report.value.includes(items[0].name));
+  picker.value=items[1].id;picker.onchange();element("#pnCopyMd").onclick();element("#pnDownloadMd").onclick();
+  assert(copied.includes(items[1].name));assert(!copied.includes(items[0].name));
+  assert.match(downloads[0].name,/\.md$/);assert.strictEqual(downloads[0].text,copied);assert.strictEqual(report.value,copied);
+  const source=element("#sourceSelect");source.value="imported";source.onchange();
+  assert.strictEqual(element("#pnDiagnosis").hidden,true);assert.strictEqual(report.value,"");
+  assert.strictEqual(element("#pnSensitivity").innerHTML,"");assert.strictEqual(element("#pnBands").innerHTML,"");
+  element("#pnDownloadMd").onclick();element("#pnExportMatrix").onclick();assert.strictEqual(downloads.length,1)
+});
+t("U3 离线复制回退选中全文",()=>{
+  const {element}=reviewPage(),area=element("#pnMarkdown");let selected="";
+  area.focus=()=>{};area.select=()=>{selected=area.value};element("#pnCopyMd").onclick();
+  assert.strictEqual(element("#pnPreview").open,true);assert.match(selected,/^# 选品诊断/);
+  assert.match(selected,/演示数据/);assert.match(element("#toast").textContent,/手动复制/)
+});
 console.log("TOTAL PASS "+pass);if(process.exitCode)process.exit(process.exitCode);
