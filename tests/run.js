@@ -510,4 +510,99 @@ t("P2-12 radar 逐项展示真实分、缺失项单独待补且不全时不绘�
   const full=c.radar({demand:80,competition:60,logistics:55});
   assert(full.svg.includes("<polygon")&&full.table.includes("<td>60</td>"));
 });
+// ===================== Plus r3 二次复审 4 项回归测试 =====================
+t("r3-P2-9 去掉固定容差：成本 1.000000000001 费率 0 保本价严格不低于真实成本",()=>{
+  const mk={id:"cny",currency:"CNY",exchangeRate:1,exchangeDirection:"CNY_TO_LOCAL",commissionRate:0,baseShipping:0,perKgFee:0};
+  const r=c.calculateProfit({price:10,purchasePrice:1.000000000001,weightKg:0,market:mk});
+  assert(r.ok&&r.breakEvenPrice>=1.000000000001,JSON.stringify(r));
+  assert.strictEqual(r.breakEvenPrice,1.01);
+  assert(r.breakEvenPrice*1-1.000000000001>=0,"保本价实际净利润必须非负");
+  // 带佣金时的脏浮点门槛同样由真实净利不等式兜底验证
+  const feeCase=c.calculateProfit({price:10,purchasePrice:1.000000000001,weightKg:0,market:{...mk,commissionRate:.1}});
+  assert(feeCase.breakEvenPrice*(1-.1)-1.000000000001>=0,feeCase.breakEvenPrice);
+});
+t("r3-P2-9 精确整分门槛与 K60 目标价不被多抬一分钱",()=>{
+  const r=c.calculateProfit({price:100,purchasePrice:50,weightKg:2,market:m});
+  assert.strictEqual(r.targets[20],85.72);
+  const exact=c.calculateProfit({price:100,purchasePrice:50,weightKg:0,market:{...m,baseShipping:0,commissionRate:.6}});
+  assert.strictEqual(exact.breakEvenPrice,150);
+  assert.strictEqual(exact.targets[20],300);
+  assert.strictEqual(exact.targets[30],600);
+  assert.strictEqual(c.ceilCentToMeet(2.3,()=>true),2.3,"已满足条件的整分候选直接保留");
+});
+t("r3-P2-10 dateOnly 对带 T 或空格时间后缀也先校验日期部分不滚动",()=>{
+  for(const bad of ["2026-02-30T00:00:00Z","2026-02-30 12:00:00","2026-13-01T08:00:00Z","2024-02-30T23:59:59Z"])
+    assert.strictEqual(c.dateOnly(bad),"",bad);
+  assert.strictEqual(c.dateOnly("2026-02-28T12:00:00Z"),"2026-02-28");
+  assert.strictEqual(c.dateOnly("2024-02-29 12:00:00"),"2024-02-29");
+  const s=c.defaultState(),bad=JSON.parse(JSON.stringify(s));bad.lastUpdated="2026-02-30T00:00:00Z";
+  const st=storageFor(s);
+  assert.strictEqual(c.restoreState(JSON.stringify(bad),s,st,when).ok,false);
+  assert.strictEqual(st.writes.length,0);
+});
+t("r3-P2-10 合法 ISO 时间戳与备份 lastUpdated 正常解析并可恢复",()=>{
+  assert.strictEqual(c.dateOnly("2026-12-27T23:30:00Z"),"2026-12-27");
+  assert.strictEqual(c.dateOnly("2026-12-27T23:30:00+08:00"),"2026-12-27");
+  assert.strictEqual(c.dateOnly("2026-12-27T"),"");
+  const s=c.defaultState(),st=storageFor(s),r=c.restoreState(JSON.stringify(s),s,st,when);
+  assert(r.ok,r.message);
+  assert(c.dateOnly(r.state.lastUpdated).startsWith("20"));
+});
+t("新增P1 汇率 1e-7 的市场经恢复→再次迁移数量与汇率完整保留",()=>{
+  const s=c.defaultState(),beforeCount=s.markets.length;
+  s.markets[0].exchangeRate=1e-7;s.markets[0].exchangeDirection="CNY_TO_LOCAL";
+  assert(c.normMarket(s.markets[0])!==null&&c.normMarket(s.markets[0]).exchangeRate===1e-7);
+  const st=storageFor(s),r=c.restoreState(JSON.stringify(s),s,st,when);
+  assert(r.ok,r.message);
+  assert.strictEqual(r.state.markets.length,beforeCount);
+  const again=c.migrateState(JSON.parse(st.getItem(key)));
+  assert.strictEqual(again.markets.length,beforeCount);
+  assert.strictEqual(again.markets[0].exchangeRate,1e-7);
+  assert(!again.marketIssues);
+});
+t("新增P1 非法市场在恢复与迁移中显式报告名称和原因，绝不静默消失",()=>{
+  const base=c.defaultState(),badName="异常小汇率市场";
+  const input=JSON.parse(JSON.stringify(base));
+  input.markets.push({...input.markets[1],id:"bad-m",name:badName,exchangeRate:0});
+  const withReport=c.migrateStateWithReport(input);
+  assert.strictEqual(withReport.state.markets.length,base.markets.length,"合法市场一个不少全部保留");
+  assert.strictEqual(withReport.droppedMarkets.length,1);
+  assert.strictEqual(withReport.droppedMarkets[0].name,badName);
+  assert(withReport.droppedMarkets[0].reason&&withReport.droppedMarkets[0].reason.includes("汇率"));
+  const migrated=c.migrateState(input);
+  assert(Array.isArray(migrated.marketIssues)&&migrated.marketIssues[0].name===badName);
+  assert(!Object.prototype.hasOwnProperty.call(JSON.parse(JSON.stringify(migrated)),"marketIssues"),"非枚举提示字段不污染备份 schema");
+  const st=storageFor(base),r=c.restoreState(JSON.stringify(input),base,st,when);
+  assert.strictEqual(r.ok,false);
+  assert(r.message.includes(badName)&&r.message.includes("汇率"),r.message);
+  assert.strictEqual(st.writes.length,0,"非法备份拒绝时不写存储");
+});
+t("新增P1 穿透评论与手选类目按商品隔离且忽略遗留未分作用域字段",()=>{
+  const tools={penetrate:{reviewText:"旧全局泄漏：质量差",category:"pet"}},A={id:"A",name:"甲商品"},B={id:"B",name:"乙商品"},ps=[A,B];
+  let ctx=c.switchPenetrateContext(tools,"demo",ps,"A");
+  assert.strictEqual(ctx.reviewText,"");assert.strictEqual(ctx.category,"");
+  c.setPenetrateInput(tools,"demo","A",{reviewText:"包装破损，物流慢",category:"beauty"});
+  ctx=c.switchPenetrateContext(tools,"demo",ps,"B");
+  assert.strictEqual(ctx.productId,"B");
+  assert.strictEqual(ctx.reviewText,"");assert.strictEqual(ctx.category,"","切到 B 不得沿用 A 的评论或类目");
+  c.setPenetrateInput(tools,"demo","B",{reviewText:"尺寸偏小",category:"pet"});
+  ctx=c.switchPenetrateContext(tools,"demo",ps,"A");
+  assert(ctx.reviewText==="包装破损，物流慢"&&ctx.category==="beauty","切回 A 恢复 A 自己的输入");
+  assert.strictEqual(c.getPenetrateInput(tools,"demo","B").reviewText,"尺寸偏小");
+});
+t("新增P1 穿透切源隔离且选品报告只取当前来源当前商品输入",()=>{
+  const tools={penetrate:{reviewText:"全局残留：包装破损",category:"beauty"}};
+  const pA={id:"SAME-1",name:"普通收纳袋",marketId:"us",price:100,purchasePrice:30,weightKg:.5,sales30:200,rating:4.6,competitorCount:10,demandScore:80,riskLevel:"low"},
+    pB={id:"SAME-1",name:"普通桌面垫",marketId:"us",price:80,purchasePrice:25,weightKg:.4,sales30:150,rating:4.5,competitorCount:8,demandScore:70,riskLevel:"low"};
+  c.setPenetrateInput(tools,"demo","SAME-1",{reviewText:"包装破损，物流慢",category:"beauty"});
+  let ctx=c.switchPenetrateContext(tools,"imported",[pB],"SAME-1");
+  assert.strictEqual(ctx.reviewText,"");assert.strictEqual(ctx.category,"");
+  const reportB=c.buildScopedSelectionReport({products:[pB],productId:ctx.productId,source:"已导入",generatedAt:"2026-12-28T00:00:00.000Z",markets:c.DEFAULT_MARKETS,weights:{demand:40,competition:30,logistics:30},competitors:[],tools:tools,sourceId:"imported"});
+  assert(reportB.html.includes("已导入")&&!reportB.html.includes("物流包装")&&!reportB.html.includes("美妆个护"));
+  assert(!reportB.csv.includes("美妆个护")&&!reportB.csv.includes("物流包装"),reportB.csv.slice(0,600));
+  ctx=c.switchPenetrateContext(tools,"demo",[pA],"SAME-1");
+  assert.strictEqual(ctx.reviewText,"包装破损，物流慢");
+  const reportA=c.buildScopedSelectionReport({products:[pA],productId:ctx.productId,source:"演示数据",generatedAt:"2026-12-28T00:00:00.000Z",markets:c.DEFAULT_MARKETS,weights:{demand:40,competition:30,logistics:30},competitors:[],tools:tools,sourceId:"demo"});
+  assert(reportA.html.includes("物流包装")&&reportA.html.includes("美妆个护")&&reportA.csv.includes("美妆个护"));
+});
 console.log("TOTAL PASS "+pass);if(process.exitCode)process.exit(process.exitCode);
