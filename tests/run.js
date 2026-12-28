@@ -2324,6 +2324,33 @@ t("Q09 Markdown 压平换行并转义商品和提示",()=>{
   assert.doesNotMatch(r.markdown,/[<\r\u2028]|(?<!\\)[|\[]/);
   assert.strictEqual(r.markdown.split("\n").filter(x=>x.startsWith("#")).length,1)
 });
+t("Q10 全部缺维度仍可导出不产生假排名，零权重维度缺失仍停算",()=>{
+  const s=choiceState();
+  s.sources.demo.products.forEach(p=>p.weightKg=null);
+  const r=c.compareSelectionCandidates(s,["C","A","B"]),parsed=c.parseCsv(r.csv);
+  assert(r.ok&&r.errors.length===0);assert(r.csv.includes("未评分（数据不足）"));
+  assert.deepStrictEqual(Array.from(r.rows,x=>[x.productId,x.score,x.grade,x.rank]),[["A",null,null,null],["B",null,null,null],["C",null,null,null]]);
+  assert.deepStrictEqual(Array.from(parsed.rows.slice(1),x=>[x[1],x[11],x[12],x[13]]),[
+    ["不排名","未评分（数据不足）","未评分（数据不足）","物流成本占比"],
+    ["不排名","未评分（数据不足）","未评分（数据不足）","物流成本占比"],
+    ["不排名","未评分（数据不足）","未评分（数据不足）","物流成本占比"]
+  ]);
+  const t2=choiceState();t2.sources.demo.products[0].weightKg=null;
+  const z=c.compareSelectionCandidates(t2,["A","B"],{demand:0,competition:0,logistics:100});
+  assert(z.ok);assert.deepStrictEqual(Array.from(z.rows,x=>[x.productId,x.score,x.rank]),[["B",100,1],["A",null,null]]);
+  assert.deepStrictEqual(Array.from(z.rows[1].missing),["物流成本占比"]);assert.match(z.markdown,/不排名.*未评分（数据不足）/);
+  assert(!z.markdown.includes("总分 null"))
+});
+t("Q11 并列跳号同步到 CSV 与 Markdown，精确小数权重可用",()=>{
+  const s=choiceState();Object.assign(s.sources.demo.products[1],{demandScore:90.01,competitorCount:4});
+  const r=c.compareSelectionCandidates(s,["B","C","A"]),parsed=c.parseCsv(r.csv);
+  assert.deepStrictEqual(Array.from(parsed.rows.slice(1),x=>[x[1],x[2],x[11],x[12]]),[["1","A","90","S"],["1","B","90","S"],["3","C","62","B"]]);
+  assert.strictEqual((r.markdown.match(/^- 第 1 名/gm)||[]).length,2);assert.match(r.markdown,/第 3 名 · 理线器 · C · t · 总分 62 B/);
+  const w=c.compareSelectionCandidates(choiceState(),["A","B"],{demand:33.3,competition:33.4,logistics:33.3});
+  assert(w.ok);assert.strictEqual(w.weightText,"需求 33.3% · 竞争 33.4% · 物流 33.3%");
+  assert.deepStrictEqual(Array.from(w.rows,x=>[x.productId,x.score]),[["A",90],["B",83.3]]);
+  assert.strictEqual(w.rows[0].rank,1)
+});
 const campaignInput=Object.freeze({discountPct:10,coupon:10,adSpend:100,targetMarginPct:10});
 function campaignError(s,id,params,pattern){
   const r=c.simulateCampaign(s,id,params);
@@ -2408,6 +2435,25 @@ t("G10 反向汇率、半分进位与目标价同源",()=>{
   assert.deepStrictEqual([r.discountedPrice,r.targetPrice,r.breakEvenPrice,r.netProfit,r.minUnits],[49.01,23.81,18.52,27.44,2]);
   assert.strictEqual(r.targetPrice,pr.targets[20]);assert.strictEqual(r.netMargin,pr.netMargin)
 });
+t("G11 零广告费与小于余额的广告费均按 1 件达标",()=>{
+  const s=choiceState(),r=c.simulateCampaign(s,"A",{discountPct:10});
+  assert(r.ok&&r.warnings.length===0);assert.strictEqual(r.adSpend,0);
+  assert.deepStrictEqual([r.discountedPrice,r.netProfit,r.targetPrice,r.minUnits,r.afterAdProfit,r.afterAdMargin],[90,21,66.67,1,21,r.netMargin]);
+  const small=c.simulateCampaign(s,"A",{discountPct:10,adSpend:.01,targetMarginPct:10});
+  assert(small.ok&&small.warnings.length===0);
+  assert.deepStrictEqual([small.minUnits,small.afterAdProfit],[1,20.99]);
+  assert(Math.abs(small.afterAdMargin-20.99/90)<1e-12);assert(small.afterAdMargin>=.1)
+});
+t("G12 折后价舍入为零拒绝，亏损叠加目标给出提高幅度",()=>{
+  const s=choiceState();
+  campaignError(s,"A",{discountPct:"99.999"},/折后价必须大于 0/);
+  const r=c.simulateCampaign(s,"A",{discountPct:40,targetMarginPct:20});
+  assert(r.ok&&r.belowBreakEven&&r.minUnits===null&&r.afterAdProfit===null&&r.afterAdMargin===null);
+  assert.deepStrictEqual([r.discountedPrice,r.targetPrice,r.breakEvenPrice],[60,85.72,66.67]);
+  assert.match(r.warnings.join(" "),/低于保本价 66\.67/);
+  assert.match(r.warnings.join(" "),/广告前利润率未达标，折后价至少需提高 25\.72 CNY/);
+  assert.strictEqual(r.breakEvenRoas,null)
+});
 t("V01 评分卡安全渲染、勾选、复制与下载",()=>{
   const s=choiceState();s.sources.demo.products[0].name="=箱|[1]<b>";
   let copied="";
@@ -2479,5 +2525,26 @@ t("V05 最多勾选五件，应用权重后保留选择并重排",()=>{
   assert.strictEqual((table.match(/data-simulate=/g)||[]).length,5);
   assert.match(table,/竞争 100%/);assert.match(table,/data-simulate="B".*data-simulate="A"/);
   assert.doesNotMatch(table,/data-simulate="F"/)
+});
+t("V06 缺维度与并列时页面表格与 CSV、Markdown 导出一致",()=>{
+  const s=choiceState();
+  Object.assign(s.sources.demo.products[1],{demandScore:90.01,competitorCount:4});
+  s.sources.demo.products.push({...s.sources.demo.products[2],id:"D",name:"缺物流",weightKg:null,demandScore:70,competitorCount:10});
+  const {element:el,downloads}=reviewPage(s);
+  el("#selectionChoices").onchange({target:{value:"3",checked:true}});
+  const table=el("#selectionTable").innerHTML;
+  assert.strictEqual((table.match(/<strong>90<\/strong>S<small>第 1 名<\/small>/g)||[]).length,2);
+  assert.match(table,/<strong>62<\/strong>B<small>第 3 名<\/small>/);
+  assert.match(table,/<td class="unscored">未评分（数据不足）<small>待补 物流成本占比<\/small><\/td>/);
+  assert.match(table,/data-simulate="A".*data-simulate="D"/);assert.match(table,/需求热度 90\.01/);assert.match(table,/物流成本占比 0%/);
+  assert.match(table,/<span class="unscored">未评分（数据不足）<\/span><\/td><\/tr><tr><th scope="row">促销测算/);
+  el("#selectionCsv").onclick();
+  const parsed=c.parseCsv(downloads[0].text);
+  assert.deepStrictEqual(Array.from(parsed.rows.slice(1),x=>[x[1],x[2],x[11],x[12],x[13]]),[
+    ["1","A","90","S",""],["1","B","90","S",""],["3","C","62","B",""],["不排名","D","未评分（数据不足）","未评分（数据不足）","物流成本占比"]
+  ]);
+  assert.match(el("#selectionMarkdown").value,/- 不排名 · 缺物流 · D · t · 未评分（数据不足）/);
+  assert.match(el("#selectionMarkdown").value,/需求热度 90\.01（90\.01 分）/);
+  assert.strictEqual(el("#selectionNotice").innerHTML,"")
 });
 console.log("TOTAL PASS "+pass);if(process.exitCode)process.exit(process.exitCode);
