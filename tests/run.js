@@ -2985,4 +2985,186 @@ t("X04 空态来源切换清空库存且不伪造市场分数",()=>{
 t("X05 两个新面板复制失败回退选中完整报告",()=>{
   const {element:el}=reviewPage(restockFixture());for(const prefix of ["restock","marketCompare"]){let selected="";const area=el("#"+prefix+"Markdown");area.focus=()=>{};area.select=()=>selected=area.value;el("#"+prefix+"Copy").onclick();assert.strictEqual(el("#"+prefix+"Preview").open,true);assert.strictEqual(selected,area.value);assert(selected.length>100)}
 });
+// v3.9 r8 固定回归，原281项及原断言完整保留。
+function longSnapshots(n){
+  const s=restockFixture(),end=Date.parse("2026-12-22T00:00:00Z");let reads=0;
+  s.sources.demo.snapshots=Array.from({length:n},(_,i)=>{const date=new Date(end-(n-1-i)*86400000).toISOString().slice(0,10),row={productId:"A",sales:30,price:100};Object.defineProperty(row,"date",{enumerable:true,get(){reads++;return date}});return row});
+  return{s,reads:()=>reads}
+}
+t("J01 300与1200快照输出一致且每条日期仅扫描一次",()=>{
+  const a=longSnapshots(300),b=longSnapshots(1200),x=c.forecastSnapshots(a.s),y=c.forecastSnapshots(b.s);
+  assert.strictEqual(x.csv,y.csv);assert.strictEqual(x.markdown,y.markdown);assert.deepStrictEqual(structuredClone(x.rows),structuredClone(y.rows));
+  assert.deepStrictEqual([a.reads(),b.reads(),x.aggregationStats.scanned,y.aggregationStats.scanned],[300,1200,300,1200]);
+  const z=longSnapshots(1200),r=c.planRestock(z.s,{days:1200,stockByProduct:{A:0}});assert.deepStrictEqual([r.rows[0].sampleCount,r.rows[0].dailyDemand,r.rows[0].recommendedQuantity,z.reads()],[1200,1,51,1200])
+});
+t("J02 一次页面刷新共享预测补货市场缓存且不跨调用陈旧",()=>{
+  const telemetry={builds:0},instrumented=script.replace('var grouped=new Map(),ids=new Set(context.scope.items.map','telemetry.builds++;var grouped=new Map(),ids=new Set(context.scope.items.map');
+  assert.notStrictEqual(instrumented,script);
+  const page=new Function("c","storageFor","key","vm","script","assert","state","browser","return ("+reviewPage.toString()+")(state,undefined,undefined,browser)")(c,storageFor,key,vm,instrumented,assert,restockFixture(),{telemetry});
+  assert.strictEqual(telemetry.builds,1);assert.match(page.element("#forecastTable").innerHTML,/普通商品/);assert.match(page.element("#marketCompareTable").innerHTML,/数据不足|本地市场/);
+  const s=restockFixture();assert.strictEqual(c.forecastSnapshots(s).rows[1].points[0].value,300);s.sources.demo.snapshots[0].sales=600;assert.strictEqual(c.forecastSnapshots(s).rows[1].points[0].value,600)
+});
+t("J03 市场净利润偶数中位数及负数零值精确聚合",()=>{
+  const even=c.compareMarkets(marketFixture()).rows[0];assert.deepStrictEqual([even.averageNetProfit,even.medianNetProfit],[60,60]);
+  const s=marketFixture(),base=s.sources.demo.products[0];s.sources.demo.products=[110,90,0].map((purchasePrice,i)=>({...base,id:String(i),purchasePrice,price:i===2?1000/9:100}));
+  const x=c.compareMarkets(s).rows[0];assert.deepStrictEqual([x.profitCount,x.averageNetProfit,x.medianNetProfit],[3,26.67,0]);
+  s.sources.demo.products.forEach(p=>p.purchasePrice=null);const missing=c.compareMarkets(s).rows[0];assert.deepStrictEqual([missing.averageNetProfit,missing.medianNetProfit],[null,null])
+});
+t("J04 市场利润金额进入排序导出及页面",()=>{
+  const s=marketFixture();s.sources.demo.products.push({...s.sources.demo.products[0],id:"Z",marketId:"u",purchasePrice:20});
+  for(const sortBy of ["averageNetProfit","medianNetProfit"]){assert.deepStrictEqual(Array.from(c.compareMarkets(s,{sortBy,direction:"desc"}).rows,x=>x.marketId),["u","t"]);assert.deepStrictEqual(Array.from(c.compareMarkets(s,{sortBy,direction:"asc"}).rows,x=>x.marketId),["t","u"])}
+  const report=c.compareMarkets(marketFixture()),csv=c.parseCsv(report.csv);assert.deepStrictEqual(Array.from(csv.rows[0].slice(-3)),["平均单件净利润","单件净利润中位数","商品ID"]);assert.deepStrictEqual(Array.from(csv.rows[1].slice(-3)),["60","60","A；B"]);assert.match(report.markdown,/平均单件净利润/);
+  const {element:el}=reviewPage(marketFixture());assert.match(el("#marketCompareTable").innerHTML,/净利润中位数/);assert.match(el("#marketCompareSort").innerHTML,/medianNetProfit/)
+});
+t("J05 评分超五与负预测保留数学值且给业务展示值",()=>{
+  const s=forecastFixture();s.sources.demo.snapshots.forEach((x,i)=>x.rating=3+i);let r=c.forecastSnapshots(s),x=r.rows[2];assert.deepStrictEqual([x.predictionValue,x.displayPredictionValue],[6,5]);assert.match(x.warnings.join("；"),/超出\[0,5\].*数学值 6.*展示值限制为5/);assert.match(r.csv,/业务展示预测值/);assert.match(r.markdown,/业务展示值/);
+  x=c.forecastSnapshots(forecastFixture([5,3,1])).rows[0];assert.deepStrictEqual([x.predictionValue,x.displayPredictionValue,x.warnings.length],[-1,0,1]);
+  s.sources.demo.snapshots.forEach((x,i)=>x.rating=2-i);x=c.forecastSnapshots(s).rows[2];assert.deepStrictEqual([x.predictionValue,x.displayPredictionValue],[-1,0])
+});
+t("J06 显式空日期和null排序严格拒绝而undefined仍缺省",()=>{
+  const s=restockFixture(),before=structuredClone(s);for(const fn of [c.forecastSnapshots,c.planRestock,c.compareMarkets])for(const endDate of ["",null," ","2026-12-22T00:00:00Z"]){const r=fn(s,{endDate});assert.strictEqual(r.ok,false);assert.deepStrictEqual([r.rows.length,r.csv,r.markdown],[0,"",""])}
+  for(const options of [{sortBy:null},{direction:null}])assert.strictEqual(c.compareMarkets(s,options).ok,false);assert.strictEqual(c.compareMarkets(s,{sortBy:undefined,direction:undefined}).ok,true);assert.deepStrictEqual(structuredClone(s),before)
+});
+t("J07 混合缺失商品在行动面板及CSV单列未分档",()=>{
+  const s=marketFixture();s.sources.demo.products.push({id:"C",name:"<待补>",marketId:"t"});const r=c.buildActionList(s);assert.deepStrictEqual([r.rows.length,r.excluded,r.excludedRows[0].productId],[2,1,"C"]);assert.strictEqual(r.excludedRows[0].reasonCode,"DATA_INSUFFICIENT");const csv=c.parseCsv(r.csv);assert.deepStrictEqual(Array.from(csv.rows[3].slice(1,4)),["未分档","C","<待补>"]);assert.match(r.markdown,/数据不足未分档/);
+  const {element:el}=reviewPage(s);assert.match(el("#actionExcluded").innerHTML,/数据不足未分档 · 1/);assert.match(el("#actionExcluded").innerHTML,/&lt;待补&gt;/);assert.doesNotMatch(el("#actionExcluded").innerHTML,/<待补>/)
+});
+t("J08 库存严格数字整数且缺失不伪造计划",()=>{
+  const s=restockFixture(),before=structuredClone(s);
+  for(const [stock,quantity] of [[0,170],[40,130],[Number.MAX_SAFE_INTEGER,0]]){const r=c.planRestock(s,{...restockOptions,stockByProduct:{A:stock}});assert.strictEqual(r.ok,true);assert.deepStrictEqual([r.rows[0].stock,r.rows[0].recommendedQuantity],[stock,quantity])}
+  for(const stock of ["40","0","4x","1.5","0x28","-1",false,true,-1,1.5,NaN,Infinity,Number.MAX_SAFE_INTEGER+1]){const r=c.planRestock(s,{stockByProduct:{A:stock}});assert.strictEqual(r.ok,false);assert.deepStrictEqual([r.rows.length,r.csv,r.markdown],[0,"",""]);assert.match(r.errors.join("；"),/非负安全整数/)}
+  for(const stock of [null,undefined,""]){const r=c.planRestock(s,{stockByProduct:{A:stock}});assert.strictEqual(r.ok,true);assert.deepStrictEqual([r.rows[0].status,r.rows[0].recommendedQuantity],["insufficient",null])}assert.deepStrictEqual(structuredClone(s),before)
+});
+t("J09 K09补强完整Markdown转义片段",()=>{
+  const s=marketFixture(),text="x|[<>]"+String.fromCharCode(10)+"y",slash=String.fromCharCode(92);s.markets[0].name=text;const md=c.compareMarkets(s).markdown;
+  assert(md.includes("x"+slash+"|"+slash+"[&lt;&gt;"+slash+"] y"));assert(md.includes(slash+"|"));assert(md.includes(slash+"["));assert(md.includes("&lt;&gt;"));assert(md.includes(slash+"] y"));assert.strictEqual(md.includes(text),false)
+});
+t("J10 X02补强两份复制结果与完整报告全等",()=>{
+  const s=restockFixture();let copied="";const {element:el}=reviewPage(s,undefined,undefined,{navigator:{clipboard:{writeText(text){copied=text}}}});
+  for(const [id,value] of [["restockLead","5"],["restockSafety","2"],["restockCoverage","10"]]){el("#"+id).value=value;el("#"+id).oninput()}el("#restockStockEditor").onchange({target:{dataset:{stockIndex:"0"},value:"40"}});
+  el("#restockCopy").onclick();assert.strictEqual(copied,c.planRestock(s,restockOptions).markdown);el("#marketCompareCopy").onclick();assert.strictEqual(copied,c.compareMarkets(s).markdown)
+});
+t("J11 X05补强回退报告来源固定ID和金额",()=>{
+  const {element:el}=reviewPage(restockFixture());for(const [id,value] of [["restockLead","5"],["restockSafety","2"],["restockCoverage","10"]]){el("#"+id).value=value;el("#"+id).oninput()}el("#restockStockEditor").onchange({target:{dataset:{stockIndex:"0"},value:"40"}});
+  for(const [prefix,amount] of [["restock","1300"],["marketCompare","80"]]){let selected="";const area=el("#"+prefix+"Markdown");area.focus=()=>{};area.select=()=>selected=area.value;el("#"+prefix+"Copy").onclick();assert.strictEqual(selected,area.value);assert.match(selected,/演示数据/);assert.match(selected,/\bA\b/);assert(selected.includes(amount));assert.strictEqual(el("#"+prefix+"Preview").open,true)}
+});
+// v3.9 新能力固定期望与页面接线回归。
+function priceChangeFixture(){const s=restockFixture();s.sources.demo.products[0].purchasePrice=50;return s}
+function weightFixture(){
+  const s=priceChangeFixture(),p=s.sources.demo.products[0];s.settings.weights={demand:50,competition:50,logistics:0};
+  s.sources.demo.products=[{...p,id:"A",name:"甲",demandScore:100,competitorCount:20},{...p,id:"B",name:"乙",demandScore:0,competitorCount:0},{...p,id:"C",name:"丙",demandScore:60,competitorCount:8}];return s
+}
+t("PC01 调价手算利润成本ROAS双评分与差值",()=>{
+  const r=c.simulatePriceChange(priceChangeFixture(),"A",80);assert.strictEqual(r.ok,true);assert.strictEqual(r.currency,"CNY");
+  assert.deepStrictEqual([r.current.price,r.current.landedCost,r.current.shippingCost,r.current.commissionCost,r.current.netProfit,r.current.netMargin,r.current.breakEvenRoas],[100,50,0,10,40,.4,2.5]);
+  assert.deepStrictEqual([r.simulated.price,r.simulated.commissionCost,r.simulated.netProfit,r.simulated.netMargin,r.simulated.breakEvenRoas],[80,8,22,.275,3.64]);
+  assert.deepStrictEqual([r.difference.price,r.difference.netProfit,r.difference.netMargin,r.difference.weightedScore,r.difference.competitionScore],[-20,-18,-.125,0,0]);
+  assert.deepStrictEqual([r.suggestedRange.min,r.suggestedRange.max],[55.56,71.43]);assert.deepStrictEqual([r.current.ruleScore,r.simulated.ruleScore],[90,80])
+});
+t("PC02 低于保本价明确亏损且无有限ROAS",()=>{
+  const r=c.simulatePriceChange(priceChangeFixture(),"A",40);assert.deepStrictEqual([r.simulated.netProfit,r.simulated.belowBreakEven,r.simulated.profitable,r.simulated.breakEvenRoas],[-14,true,false,null]);assert.match(r.warnings.join("；"),/低于保本价 55.56 CNY/)
+});
+t("PC03 非法新价拒绝字符串非有限及上界",()=>{
+  const s=priceChangeFixture(),before=structuredClone(s);for(const value of [-1,0,NaN,Infinity,-Infinity,"80",null,undefined,1e12+1]){const r=c.simulatePriceChange(s,"A",value);assert.strictEqual(r.ok,false);assert(r.errors.length>0);assert.deepStrictEqual([r.rows.length,r.csv,r.markdown],[0,"",""])}assert.strictEqual(c.simulatePriceChange(s,"A",1e12).ok,true);assert.deepStrictEqual(structuredClone(s),before)
+});
+t("PC04 空白不存在与重复商品ID严格拒绝",()=>{
+  const s=priceChangeFixture();for(const id of ["",null,undefined,"ghost"," "])assert.strictEqual(c.simulatePriceChange(s,id,80).ok,false);s.sources.demo.products.push({...s.sources.demo.products[0]});assert.strictEqual(c.simulatePriceChange(s,"A",80).ok,false)
+});
+t("PC05 情景按输入顺序保留重复并返回固定逐档结果",()=>{
+  const r=c.simulatePriceChange(priceChangeFixture(),"A",80,{scenarioPrices:[120,80,120,100]});assert.deepStrictEqual(Array.from(r.scenarios,x=>[x.price,x.netProfit,x.breakEvenRoas]),[[120,58,2.07],[80,22,3.64],[120,58,2.07],[100,40,2.5]]);
+  assert.deepStrictEqual(Array.from(c.simulatePriceChange(priceChangeFixture(),"A",80).scenarios,x=>x.price),[90,95,100,105,110]);assert.strictEqual(c.simulatePriceChange(priceChangeFixture(),"A",80,{scenarioPrices:[]}).rows.length,2)
+});
+t("PC06 目标价向上取分及不可达目标明确警示",()=>{
+  const s=priceChangeFixture();assert.strictEqual(c.simulatePriceChange(s,"A",80,{targetMarginPct:30}).simulated.targetPrice,83.34);const r=c.simulatePriceChange(s,"A",80,{targetMarginPct:95});assert.strictEqual(r.suggestedRange.max,null);assert.match(r.warnings.join("；"),/目标价不可达/)
+});
+t("PC07 缺维度不造零分缺成本不造利润",()=>{
+  const s=priceChangeFixture();s.sources.demo.products[0].weightKg=null;let r=c.simulatePriceChange(s,"A",80);assert.deepStrictEqual([r.simulated.weightedScore,r.simulated.netProfit,r.difference.netProfit],[null,null,null]);assert.match(r.markdown,/未评分/);
+  s.sources.demo.products[0].weightKg=.5;s.sources.demo.products[0].purchasePrice=null;r=c.simulatePriceChange(s,"A",80);assert.strictEqual(r.simulated.netProfit,null);assert.strictEqual(r.simulated.weightedScore,90)
+});
+t("PC08 调价CSV四种公式前缀及前导空白均保护",()=>{
+  for(const name of ["=x","+x","-x","@x","  =x",String.fromCharCode(9)+"+x"]){const s=priceChangeFixture();s.sources.demo.products[0].name=name;const parsed=c.parseCsv(c.simulatePriceChange(s,"A",80).csv);assert.strictEqual(parsed.rows[1][2],"'"+name);assert.strictEqual(parsed.errors.length,0)}
+});
+t("PC09 调价Markdown完整转义商品与市场",()=>{
+  const s=priceChangeFixture(),name="x|[<>]"+String.fromCharCode(10)+"y",slash=String.fromCharCode(92);s.sources.demo.products[0].name=name;s.markets[0].name=name;const md=c.simulatePriceChange(s,"A",80).markdown;assert(md.includes("x"+slash+"|"+slash+"[&lt;&gt;"+slash+"] y"));assert.strictEqual(md.includes(name),false);assert.strictEqual(md.includes("<"),false)
+});
+t("PC10 调价非法选项无导出且不更改冻结状态",()=>{
+  const s=priceChangeFixture(),before=structuredClone(s);for(const options of [null,[],{targetMarginPct:100},{targetMarginPct:-1},{targetMarginPct:"20"},{scenarioPrices:["80"]},{scenarioPrices:[0]},{scenarioPrices:[Infinity]},{scenarioPrices:[1e12+1]},{scenarioPrices:Array(22).fill(80)},{weights:{demand:0,competition:0,logistics:0}},{extra:1}])assert.strictEqual(c.simulatePriceChange(s,"A",80,options).ok,false);
+  function freeze(o){if(o&&typeof o==="object"){Object.values(o).forEach(freeze);Object.freeze(o)}}freeze(s);assert.strictEqual(c.simulatePriceChange(s,"A",80).simulated.netProfit,22);assert.deepStrictEqual(structuredClone(s),before)
+});
+t("PC11 调价竞品价格定位复用同市场同币种口径",()=>{
+  const s=priceChangeFixture();s.sources.demo.competitors=bandRows([60,80,100,120]);const r=c.simulatePriceChange(s,"A",130);assert.strictEqual(r.current.pricePosition,"带内");assert.strictEqual(r.simulated.pricePosition,"高于 P75");assert.strictEqual(r.difference.competitionScore,0)
+});
+t("PC12 调价半分ROAS复用精确利润且不覆盖来源",()=>{
+  const s=priceChangeFixture();s.sources.demo.products[0].purchasePrice=52.27;const r=c.simulatePriceChange(s,"A",80.3);assert.deepStrictEqual([r.simulated.netProfit,r.simulated.breakEvenRoas],[20,4.02]);s.activeSource="imported";assert.strictEqual(c.simulatePriceChange(s,"A",80.3).ok,false)
+});
+t("WS01 默认相对10%扰动固定权重分数及稳定比例",()=>{
+  const r=c.analyzeWeightSensitivity(weightFixture());assert.strictEqual(r.ok,true);assert.deepStrictEqual(structuredClone(r.scenarios[0].weights),{demand:45,competition:55,logistics:0});
+  assert.deepStrictEqual(Array.from(r.rows,x=>[x.productId,x.baseScore,x.baseRank,x.maximumRise,x.maximumDrop]),[["A",50,2,0,1],["B",50,3,1,0],["C",60,1,0,0]]);assert.strictEqual(r.summary.stableRatio,1/3);assert.strictEqual(r.summary.averageRankChange,2/9);assert.strictEqual(r.summary.isStable,false)
+});
+t("WS02 绝对档位排名变动及最敏感维度固定回归",()=>{
+  const r=c.analyzeWeightSensitivity(weightFixture(),{levels:[0,100],topN:2});assert.deepStrictEqual(Array.from(r.rows,x=>[x.productId,x.maximumRise,x.maximumDrop,x.rankChangeMagnitude,x.maxScoreChange,x.mostSensitiveDimension]),[["B",2,0,2,50,"demand"],["C",0,2,2,40,"logistics"],["A",1,1,1,50,"demand"]]);
+  assert.strictEqual(r.summary.averageRankChange,8/9);assert.strictEqual(r.summary.stableRatio,0);assert.deepStrictEqual(Array.from(r.summary.mostSensitive,x=>x.productId),["B","C"]);assert.deepStrictEqual(Array.from(r.rows[0].cases,x=>[x.score,x.rank]),[[100,1],[0,3],[0,3],[100,1],[50,3],[100,2]])
+});
+t("WS03 缺维度即使零权重仍单列数据不足",()=>{
+  const s=weightFixture();s.sources.demo.products[0].weightKg=null;const r=c.analyzeWeightSensitivity(s);assert.deepStrictEqual(Array.from(r.rows,x=>x.productId),["B","C"]);assert.deepStrictEqual([r.unscored[0].productId,r.unscored[0].baseScore,r.unscored[0].baseRank],["A",null,null]);assert.match(r.csv,/数据不足/);assert.match(r.markdown,/缺维度不计分/)
+});
+t("WS04 delta与绝对档位非法值严格拒绝",()=>{
+  const s=weightFixture();for(const options of [null,[],{delta:0},{delta:.009},{delta:1.01},{delta:"0.1"},{delta:NaN},{delta:Infinity},{levels:[]},{levels:[-1]},{levels:[101]},{levels:["50"]},{levels:[0],delta:.1},{topN:0},{topN:1.2},{weights:{demand:0,competition:0,logistics:0}},{extra:1}]){const r=c.analyzeWeightSensitivity(s,options);assert.strictEqual(r.ok,false);assert.deepStrictEqual([r.rows.length,r.csv,r.markdown],[0,"",""])}assert.strictEqual(c.analyzeWeightSensitivity(s,{delta:1}).ok,true)
+});
+t("WS05 全缺数据空商品与无权重明确处理",()=>{
+  const s=weightFixture();s.sources.demo.products=[{id:"N",name:"待补",marketId:"t"}];let r=c.analyzeWeightSensitivity(s);assert.deepStrictEqual([r.rows.length,r.unscored.length,r.summary.stableRatio,r.summary.averageRankChange,r.summary.isStable],[0,1,null,null,null]);assert.match(r.message,/数据不足/);
+  s.sources.demo.products=[];r=c.analyzeWeightSensitivity(s);assert.strictEqual(r.rows.length,0);assert.match(r.message,/暂无商品/);s.settings.weights=null;assert.strictEqual(c.analyzeWeightSensitivity(s).ok,false)
+});
+t("WS06 同分排名与敏感度排序均以ID稳定排序",()=>{
+  const s=weightFixture(),p=s.sources.demo.products[0];s.sources.demo.products=[{...p,id:"Z"},{...p,id:"A"}];const r=c.analyzeWeightSensitivity(s);assert.deepStrictEqual(Array.from(r.rows,x=>[x.productId,x.baseRank,x.rankChangeMagnitude]),[["A",1,0],["Z",2,0]]);assert.strictEqual(r.summary.stableRatio,1);assert.strictEqual(r.summary.isStable,true)
+});
+t("WS07 权重精确合计100且零余权重平均分配",()=>{
+  const s=weightFixture();s.settings.weights={demand:100,competition:0,logistics:0};const r=c.analyzeWeightSensitivity(s,{levels:[50]});assert.deepStrictEqual(structuredClone(r.scenarios[0].weights),{demand:50,competition:25,logistics:25});
+  for(const scenario of r.scenarios)assert.strictEqual(c.parseWeights(scenario.weights)!==null,true);assert.strictEqual(c.analyzeWeightSensitivity(weightFixture(),{levels:[33.33]}).ok,true)
+});
+t("WS08 权重CSV四种前缀及Markdown逐字符保护",()=>{
+  for(const name of ["=x","+x","-x","@x"]){const s=weightFixture();s.sources.demo.products[0].name=name;const csv=c.parseCsv(c.analyzeWeightSensitivity(s).csv);assert.strictEqual(csv.rows[1][3],"'"+name)}
+  const s=weightFixture(),name="x|[<>]"+String.fromCharCode(10)+"y",slash=String.fromCharCode(92);s.sources.demo.products[0].name=name;const md=c.analyzeWeightSensitivity(s).markdown;assert(md.includes("x"+slash+"|"+slash+"[&lt;&gt;"+slash+"] y"));assert.strictEqual(md.includes(name),false)
+});
+t("WS09 扰动前后冻结状态及输入档位不变",()=>{
+  const s=weightFixture(),options={levels:[0,100]},before=structuredClone(s);function freeze(o){if(o&&typeof o==="object"){Object.values(o).forEach(freeze);Object.freeze(o)}}freeze(s);freeze(options);const r=c.analyzeWeightSensitivity(s,options);assert.strictEqual(r.rows[0].productId,"B");assert.deepStrictEqual(structuredClone(s),before);assert.deepStrictEqual(options.levels,[0,100])
+});
+t("WS10 显式权重覆盖只影响本次分析且逐档可导出",()=>{
+  const s=weightFixture(),r=c.analyzeWeightSensitivity(s,{weights:{demand:100,competition:0,logistics:0}});assert.strictEqual(r.rows.find(x=>x.productId==="A").baseScore,100);assert.deepStrictEqual(s.settings.weights,{demand:50,competition:50,logistics:0});const csv=c.parseCsv(r.csv);assert.strictEqual(csv.rows.filter(x=>x[1]==="情景").length,18);assert.strictEqual(csv.rows.length,22)
+});
+t("V39-UI01 新入口和所有用户可控文本转义",()=>{
+  const s=weightFixture();s.sources.demo.products[0].name="<img src=x>";const {element:el}=reviewPage(s);assert.match(el("#nav").innerHTML,/data-view="pricechange"/);assert.match(el("#nav").innerHTML,/data-view="weightsensitivity"/);
+  for(const id of ["#priceChangeProduct","#weightSensitivityTable"]){assert.match(el(id).innerHTML,/&lt;img src=x&gt;/);assert.doesNotMatch(el(id).innerHTML,/<img/)}assert.match(el("#view-overview").innerHTML,/查看调价模拟/)
+});
+t("V39-UI02 参数下载复制与完整报告一致且不写存储",()=>{
+  const s=priceChangeFixture();let copied="";const {element:el,downloads,storage}=reviewPage(s,undefined,undefined,{navigator:{clipboard:{writeText(text){copied=text}}}}),before=storage.writes.length;
+  el("#priceChangePrice").value="80";el("#priceChangeScenarios").value="80,100,120";el("#priceChangePrice").oninput();el("#priceChangeCsv").onclick();el("#priceChangeCopy").onclick();const r=c.simulatePriceChange(s,"A",80,{scenarioPrices:[80,100,120]});assert.strictEqual(downloads[0].text,r.csv);assert.strictEqual(copied,r.markdown);assert.match(el("#priceChangeCards").innerHTML,/22 CNY/);
+  el("#weightSensitivityLevels").value="0,100";el("#weightSensitivityLevels").oninput();el("#weightSensitivityCsv").onclick();el("#weightSensitivityCopy").onclick();const w=c.analyzeWeightSensitivity(s,{levels:[0,100]});assert.strictEqual(downloads[1].text,w.csv);assert.strictEqual(copied,w.markdown);assert.strictEqual(storage.writes.length,before)
+});
+t("V39-UI03 错误态清空结果禁用导出且可恢复",()=>{
+  const {element:el,downloads}=reviewPage(priceChangeFixture());el("#priceChangePrice").value="0";el("#priceChangePrice").oninput();assert.strictEqual(el("#priceChangeCsv").disabled,true);assert.strictEqual(el("#priceChangeMarkdown").value,"");el("#priceChangeCsv").onclick();assert.strictEqual(downloads.length,0);
+  el("#priceChangePrice").value="80";el("#priceChangePrice").oninput();assert.strictEqual(el("#priceChangeCsv").disabled,false);el("#weightSensitivityDelta").value="2";el("#weightSensitivityDelta").oninput();assert.match(el("#weightSensitivityNotice").textContent,/delta/);assert.strictEqual(el("#weightSensitivityMarkdown").value,"");assert.strictEqual(el("#weightSensitivityCsv").disabled,true)
+});
+t("V39-UI04 切换来源空态不残留商品价格及旧报告",()=>{
+  const {element:el}=reviewPage(priceChangeFixture());el("#priceChangePrice").value="80";el("#priceChangePrice").oninput();el("#sourceSelect").value="imported";el("#sourceSelect").onchange();assert.match(el("#priceChangeNotice").textContent,/暂无可模拟商品/);assert.strictEqual(el("#priceChangeMarkdown").value,"");assert.strictEqual(el("#priceChangeCards").innerHTML,"");assert.strictEqual(el("#weightSensitivityMarkdown").value.includes(" / A"),false);assert.strictEqual(el("#weightSensitivityCsv").disabled,true);
+  el("#sourceSelect").value="demo";el("#sourceSelect").onchange();assert.strictEqual(String(el("#priceChangePrice").value),"100");assert.match(el("#weightSensitivityTable").innerHTML,/普通商品/)
+});
+t("V39-UI05 复制失败完整回退与缺失数据单列",()=>{
+  const s=priceChangeFixture();s.sources.demo.products.push({id:"N",name:"<缺失>",marketId:"t"});const {element:el}=reviewPage(s);assert.match(el("#weightSensitivityMissing").innerHTML,/&lt;缺失&gt;/);
+  for(const prefix of ["priceChange","weightSensitivity"]){let selected="";const area=el("#"+prefix+"Markdown");area.focus=()=>{};area.select=()=>selected=area.value;el("#"+prefix+"Copy").onclick();assert.strictEqual(selected,area.value);assert.match(selected,/演示数据/);assert.match(selected,/\bA\b/);assert(selected.includes(prefix==="priceChange"?"| 40 |":"90 / 1"));assert.strictEqual(selected,prefix==="priceChange"?c.simulatePriceChange(s,"A",100).markdown:c.analyzeWeightSensitivity(s).markdown);assert.strictEqual(el("#"+prefix+"Preview").open,true)}
+});
+t("PC13 默认情景保留原价精度且范围边界不阻断有效模拟",()=>{
+  const s=priceChangeFixture();s.sources.demo.products[0].price=50.005;assert.strictEqual(c.simulatePriceChange(s,"A",80).scenarios[2].price,50.005);
+  s.sources.demo.products[0].price=.001;let r=c.simulatePriceChange(s,"A",80);assert.strictEqual(r.ok,true);assert.deepStrictEqual(Array.from(r.scenarios,x=>x.price),[.001]);assert.match(r.warnings.join("；"),/超出有效价格范围.*略过/);assert.match(r.csv,/档位已略过/);assert.match(r.markdown,/档位已略过/);
+  s.sources.demo.products[0].price=1e12;r=c.simulatePriceChange(s,"A",80);assert.deepStrictEqual(Array.from(r.scenarios,x=>x.price),[9e11,9.5e11,1e12]);assert.strictEqual(r.simulated.netProfit,22)
+});
+t("PC14 缺佣金费率不伪装成零佣金或零利润",()=>{
+  const s=priceChangeFixture();s.markets[0].commissionRate=null;const r=c.simulatePriceChange(s,"A",80);assert.strictEqual(r.ok,true);assert.deepStrictEqual([r.current.commissionCost,r.simulated.commissionCost,r.simulated.netProfit,r.simulated.targetPrice],[null,null,null,null]);assert.match(r.warnings.join("；"),/利润数据不足/)
+});
+t("J12 库存UI边界转数字并显示非法输入且可恢复",()=>{
+  const {element:el,downloads}=reviewPage(restockFixture());for(const [id,value] of [["restockLead","5"],["restockSafety","2"],["restockCoverage","10"]]){el("#"+id).value=value;el("#"+id).oninput()}
+  const stock=value=>el("#restockStockEditor").onchange({target:{dataset:{stockIndex:"0"},value}});stock("40");el("#restockCsv").onclick();const csv=c.parseCsv(downloads[0].text);assert.deepStrictEqual(Array.from(csv.rows[1]).filter((_,i)=>[6,14,16].includes(i)),["40","130","1300"]);
+  for(const value of ["1.5","-1","4x","9007199254740992"]){stock(value);assert.match(el("#restockNotice").textContent,/非负安全整数/);assert.strictEqual(el("#restockCsv").disabled,true);assert.strictEqual(el("#restockMarkdown").value,"")}
+  stock("0");assert.strictEqual(el("#restockCsv").disabled,false);assert.match(el("#restockMarkdown").value,/170/);stock("");assert.match(el("#restockTable").innerHTML,/库存数据不足/);assert.match(el("#restockMarkdown").value,/数据不足/)
+});
 console.log("TOTAL PASS "+pass);if(process.exitCode)process.exit(process.exitCode);

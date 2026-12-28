@@ -1,6 +1,49 @@
-# 跨境雷达 · CommerceOS v3.8
+# 跨境雷达 · CommerceOS v3.9
 
 离线单文件跨境电商决策工作台。`dist/index.html` 内联 CSS/JS，可直接双击打开，无外部依赖。数据保存在 localStorage，页面显示当前数据来源和更新时间。浏览器禁止访问存储时会提示内存模式，关闭页面前请导出 JSON。
+
+## v3.9 调价模拟与权重敏感性
+
+侧栏与大屏新增「调价模拟」「权重敏感性」。两面板均支持参数、结果表、错误与空态、安全CSV、完整Markdown复制及复制受限时的全文选中回退，切换来源后按当前数据重算。所有参数只在当前页面使用，不写入v3存档。表格沿用横向滚动容器，用户文本通过esc转义。
+
+### 调价情景模拟接口
+
+导出为 window.__ecCore.simulatePriceChange(state, productId, newPrice, options)。商品必须存在于当前来源且ID唯一，当前售价必须可用，市场和币种必须匹配。newPrice严格接受大于0且不超过1e12的有限数字，数字字符串、空值、非有限值均拒绝。非法参数返回ok=false、errors、空rows/csv/markdown。
+
+- options.scenarioPrices可传0至21项售价，逐项执行相同价格校验，保持输入顺序和重复项。省略时按当前价的90%、95%、原价、105%、110%生成情景，变化价按既有促销金额口径舍入到分，原价档保持原始精度。默认档位因极小价或上限而无效时略过并明确警示，仍保留有效原价；显式输入的非法档位严格报错。
+- options.targetMarginPct默认20，严格接受[0,100)内的数字百分数；weights省略时沿用当前已应用权重，显式权重须为三项非负数字且合计100%。
+- current和simulated包含售价、采购及物流成本landedCost、物流成本、平台佣金、单件净利润、净利率、保本ROAS、保本价、目标价、盈亏判断、加权分、完整规则分、竞争维度分、竞品价格定位与警示。difference返回对应数值变化，缺任一侧时为null。利润率变化按百分点两位小数后以比例返回。
+- scenarios是输入顺序的逐档结果；rows按当前、模拟、情景顺序用于导出。suggestedRange.min为保本价，max为目标价。目标因佣金与目标率之和过高而不可达时max为null并警示。低于保本分币价时提示风险；非正利润无有限保本ROAS。此区间是成本目标参考，不代表最优定价。
+- 复用evaluateProduct内的calculateProfit、完整双评分与competitorPriceBands。保本及目标反推走既有profitBasis/profitFloor，与computeFloorPrice共用minimumCentPrice，保留原始整数成本而不先舍入K。ROAS复用adBreakEven的精确整数利润，80.30÷20仍为4.02。
+- 售价会影响物流成本占比和竞品价格定位，需求热度、竞品数、销量等保持现有值，不推断需求弹性。缺维度不计完整分数；缺成本或佣金时相应利润、费用为null，保留数据不足提示。币种来自所属市场，仅包含现有采购、物流及佣金口径，没有虚构广告或额外平台费用。
+
+### 权重敏感性接口
+
+导出为 window.__ecCore.analyzeWeightSensitivity(state, options)。复用evaluateProduct取得基准维度，逐情景调用computeWeightedScore；缺维度商品单列unscored，baseScore/baseRank为null，即使该维度权重为0也不参与排名。空商品返回空结果及说明，无有效权重严格报错。
+
+| 选项 | 口径 |
+| --- | --- |
+| delta | 默认0.1，严格接受0.01至1的数字比例，表示每个维度基准权重分别相对减少和增加该比例。 |
+| levels | 可选1至21项0至100的数字百分数，为每个维度依次设置的绝对权重档位；与显式delta互斥。 |
+| weights | 默认使用state.settings.weights，须为三项有效数字且合计100%。 |
+| topN | 默认5，1至100的整数，仅影响最敏感商品汇总数量。 |
+
+- 固定情景顺序为需求、竞争、物流，每维先减后增，或按levels输入顺序。目标权重限制到[0,100]并保留百分数两位小数，其余权重按基准比例分配剩余基点，最后一项补余，合计精确为100。其余两项基准均为0时等分余量，奇数基点先给固定维度顺序中的第一项。零权重的相对扰动仍为0，重复情景保留。
+- 基准与各情景均按完整分值降序、商品ID升序赋连续排名，同分按ID决定顺序。每商品返回baseScore、baseRank、maximumRise、maximumDrop、rankChangeMagnitude、maxScoreChange、mostSensitiveDimension及按输入顺序排列的cases。最大排名幅度取最大上升和最大下降中的较大值；最敏感维度取相对基准最大绝对分差，分差相同时保留固定维度顺序中的第一项，全无分差时为null。
+- rows按排名变动幅度降序、ID升序稳定排序。summary.mostSensitive返回Top N；averageRankChange为全部有效商品、全部情景的绝对名次变化均值；stableRatio为所有情景均无排名变化的商品占比；isStable表示该占比是否为100%。无有效评分时这三项为null，不伪装为零变动。
+- CSV包含商品汇总、逐情景分值与排名、缺失商品原因；Markdown同时列出权重、商品汇总、逐情景详情与数据不足清单。两种导出复用toCsv/csvSafeCell及markdownText。
+
+### Plus r8修复与兼容说明
+
+- 快照改为一次遍历建立商品、日期聚合Map，各指标独立sum/count并沿用同日r2均值；每个商品只排序一次日期。forecastSnapshots、planRestock、compareMarkets及buildActionList的同步调用链共用上下文，renderAll在一次刷新中共享日聚合、预测和行动结果，finally释放，不跨刷新保存陈旧结果。aggregateSnapshots本身也改为每次调用单次扫描，继续复用同一均值工具。长快照回归检查结果与扫描次数，不使用绝对耗时阈值。
+- compareMarkets新增averageNetProfit、medianNetProfit、可追溯productIds；只在单市场、单币种内聚合有效单件净利润，保留0和负值。均值和偶数中位数复用精确十进制舍入到分，无样本返回null；两个金额字段加入排序白名单、页面、CSV和Markdown。[40,80]对应60/60，[-20,0,100]对应26.67/0。
+- forecastSnapshots保留原始predictionValue，新增displayPredictionValue。价格、销量展示下限为0，评分展示在[0,5]内，超界明确警示，页面和两种导出同时表达数学值与展示值。
+- 显式空字符串、null或非规范endDate均拒绝；市场排序字段与方向仅undefined使用默认，null严格拒绝。
+- buildActionList继续保持rows不包含全缺数据商品与excluded计数，另返回excludedRows。行动面板显示待补数量和清单；混合数据CSV包含排除原因，全缺数据时保留主导出禁用契约，可用新增「导出待补数据 CSV」入口导出。
+- stockByProduct严格接受非负安全整数数字，数字字符串、负数、非整数、非有限数和布尔值均拒绝；null、undefined、空字符串约定为库存缺失。页面在调用纯函数前用现有parseCountValue转换有效输入文本，非法文本保留并报错，留空仍表示缺失。决策与理由为执行第二轮验收的严格类型要求，并保持输入框可用；提前期、安全天数、覆盖天数、箱规维持严格数字整数。
+- K09、X02、X05原断言完整保留，追加J09–J11检查完整转义片段、完整报告相等及回退报告的来源、固定商品ID和金额。
+
+第二轮实跑node tests/run.js得到TOTAL PASS 322、FAIL_COUNT=0、退出码0。原281项测试代码与退出逻辑逐字保留，新增41项，测试文件仅追加182行。J01–J12覆盖r8，PC01–PC14覆盖调价，WS01–WS10覆盖权重，V39-UI01–V39-UI05覆盖页面。完整名称与真实输出见HANDOFF顶部。真实浏览器窄屏视觉效果未验证，Node VM页面事件、转义、空态与来源切换已验证。
 
 ## v3.8 补货计划与市场组合对比
 
@@ -16,7 +59,7 @@
 | `safetyDays` | 7，0至3660的整数。 |
 | `coverageDays` | 30，1至3660的整数，表示到货后目标覆盖期。 |
 | `packSize` | 1，1至1,000,000的整数，1表示按单件补货。 |
-| `stockByProduct` | 商品ID到非负安全整数的映射，也接受严格十进制整数文本；空值表示缺失，未知ID或非法库存严格报错。 |
+| `stockByProduct` | 商品ID到非负安全整数数字的映射，数字字符串拒绝；null、undefined、空字符串表示缺失，未知ID或非法库存严格报错。页面边界转换有效数字文本。 |
 | `days` / `minSamples` / `endDate` | 直接复用预测接口的窗口、最少有效日期数和基准日校验，默认30天 / 3个日期 / 最近有效快照日。 |
 
 **决策与理由** 现有v3商品结构没有库存字段，库存仅通过本次选项或页面临时输入提供，切换来源后清空，不扩展备份格式。不提供服务水平百分比，现有数据不足以推算统计置信度。安全天数是明确的经营假设。
@@ -31,7 +74,7 @@
 
 `window.__ecCore.compareMarkets(state, options)` 返回每个已配置市场的商品数、有评分数、平均加权分、有效利润数、平均净利率、竞品条数、有效价格样本数、价格带覆盖率、风险 / 合规提醒商品数和快照覆盖天数。复用行动清单提供的完整评分和既有利润结果，不复制评分或利润公式。空市场 / 全缺数据的均分和利润率为null，附数据不足说明。
 
-- `sortBy` 白名单为 `marketId`、`productCount`、`scoredCount`、`averageWeightedScore`、`averageNetMargin`、`competitorCount`、`competitorPriceCount`、`priceBandCoverage`、`riskWarningCount`、`complianceWarningCount`、`snapshotDays`。默认按平均加权分排序，`direction` 默认 `desc`，也接受 `asc`。缺值始终末尾，同值按市场ID升序。非法排序字段和方向严格报错并返回空导出。
+- `sortBy` 白名单为 `marketId`、`productCount`、`scoredCount`、`averageWeightedScore`、`averageNetMargin`、`competitorCount`、`competitorPriceCount`、`priceBandCoverage`、`riskWarningCount`、`complianceWarningCount`、`snapshotDays`、`averageNetProfit`、`medianNetProfit`。默认按平均加权分排序，`direction` 默认 `desc`，也接受 `asc`。缺值始终末尾，同值按市场ID升序。非法排序字段和方向严格报错并返回空导出。
 - `weights` 省略时沿用当前已应用权重；`days`、`endDate` 复用快照预测的窗口校验。重复市场ID严格拒绝，无法归属已配置市场的商品仅计入汇总 `unassignedProductCount`。
 - 加权均分只使用维度完整的评分，缺任一维度即使权重为0也不计分。利润均值只使用既有利润计算成功项。均分保留两位小数，平均净利率按百分数保留两位小数后以比例返回，与页面展示精度一致。不同币种不相加利润金额。
 - 竞品条数统计匹配市场的当前来源原始记录；有效价格样本复用 `competitorPriceBands` 的最新记录、同明确币种、有效价格规则。价格带覆盖率 = 可得到既有价格定位的商品数 ÷ 本市场全部商品数，空市场返回null。
