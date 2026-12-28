@@ -1,6 +1,45 @@
-# 跨境雷达 · CommerceOS v3.9
+# 跨境雷达 · CommerceOS v4.0
 
 离线单文件跨境电商决策工作台。`dist/index.html` 内联 CSS/JS，可直接双击打开，无外部依赖。数据保存在 localStorage，页面显示当前数据来源和更新时间。浏览器禁止访问存储时会提示内存模式，关闭页面前请导出 JSON。
+
+## v4.0 预算组合与竞品定价建议
+
+侧栏和数据大屏新增「预算分配」「定价建议」。预算可输入CNY金额、查看汇总及排除原因、下载或复制CSV、复制Markdown。定价可选择市场、商品和目标利润率，查看区间来源及警示，下载CSV或复制Markdown。输入错误时清空旧报告并禁用导出，切换来源或删除商品后重新计算。复制使用页面修订号和面板请求序号，参数或来源改回原值、切换CSV/Markdown时旧请求仍失效。迟到成功不覆盖提示，迟到失败不打开旧预览。已提交给浏览器的剪贴板写入本身无法取消，保护范围为页面提示、预览和回退。表格沿用横向滚动，侧栏增加独立纵向滚动，全部用户文本复用esc。数据仍为本地演示或用户导入，未接入平台接口。
+
+### 预算接口与工程决策
+
+导出为 window.__ecCore.allocateBudget(state, options)。budget必填，严格接受大于0且不超过1e12的有限数字。0、负数、数字字符串、空值、非有限数均拒绝。另支持days、minSamples、endDate，直接复用forecastSnapshots的默认窗口和严格校验，拒绝未知选项。非法参数返回ok=false、errors、空rows/csv/markdown。
+
+- 决策与理由。跨市场预算必须使用统一币种，因此budget、unitCost、cost、预计利润和totals均为CNY。单位投入采用profitBasis的采购加物流成本，再计提按当前售价计算的佣金，使用已有双向汇率还原CNY。单位投入向上取到分，预算参与分配部分向下取到分，余厘原样保留在remainingBudget，保证不会透支。
+- 月需求采用forecastSnapshots中sales的下一自然日数学预测值。sales原始指标是近30天销量，因此dailyDemand=predictionValue/30，monthlySales为同一值乘30还原的月销量情景。至少3个有效日期，缺日不补零，样本不足、预测非正、缺价格或成本均进入excluded，不用当前商品销量补历史。
+- 候选整月利润采用精确单件利润乘monthlySales，再折算CNY。排序回报率roi为该候选整月利润除以分币单位投入，用整数有理数比较降序，同值按商品ID升序。贪心一次购买floor(剩余分币预算/单位分币成本)件，继续用余款尝试后续更便宜商品，不设置额外采购上限。
+- 决策与理由。为避免购买件数重复放大同一月需求，已分配行的expectedSales=min(units, monthlySales)，每件最多售出一次，expectedMonthlyProfit采用精确单件利润乘expectedSales；超出预测月需求的库存给占款警示。candidateMonthlyProfit保留排序所用的整月需求利润，roi是排序指标，组合实际资金回报应使用行预计利润除以cost。paybackDays=cost/该行精确月利润×30，只是恒定月利润假设下的静态估算，无法表示时为null，不代表销售、收益或交期承诺。
+- 零或负单件利润、零投入无法计算回报率、成本或利润超出范围均有排除原因。rows只含实际分配行，包含productId、name、unitCost、units、cost、expectedMonthlyProfit、roi、paybackDays、expectedSales、monthlySales、dailyDemand、candidateMonthlyProfit和currency。totals提供allocatedCost、remainingBudget、expectedMonthlyProfit、itemCount，其中itemCount为配置总件数。空商品正常返回空列表、预算全额余额和说明。
+- CSV包含分配与排除行，通过toCsv/csvSafeCell。Markdown包含汇总、明细、排除原因与模型警示，用户字段通过markdownText。不修改state、权重或快照，没有随机源或当前时间依赖，所有参数仅在页面或本次调用中生效。
+
+固定样例为售价100、采购价50、佣金10%、汇率1、物流0、三日sales均30。预算600对应单位投入60、10件、资金600、预计月利润400、排序roi=20、静态回本45天。预算6000对应100件，月利润只计30件可售数量即1200，并警示库存占款。
+
+### 定价接口与区间规则
+
+导出为 window.__ecCore.buildPricingAdvice(state, marketId, productId, options)。市场和商品必须存在且匹配、商品ID唯一；缺价格、采购价、物流参数、佣金或汇率均返回明确errors和空导出。options仅接受targetMarginPct，默认20，严格数字范围为[0,100)。
+
+- 复用competitorPriceBands的同市场同明确币种、每独立竞品最新记录及R-7分位数口径，保留sampleCount、p25、median、p75。样本少于3个时ok仍为true，但status=insufficient并警示暂定参考。无竞品位置为「无竞品」。
+- 复用profitBasis/profitFloor和minimumCentPrice计算保本价、目标价。建议下限为max(保本价,P25)并向上取分，上限优先采用P75并向下取分；无竞品时回退到目标价。lowerSource和upperSource明确记录「保本价/竞品P25」与「目标价/竞品P75」。目标价是独立利润参考，不在已有市场带上沿之外额外扩大区间。
+- 下限大于上限或没有可计算上限时feasible=false、suggestedRange两端均为null，原lowerBound/upperBound仍保留供核查并明确警示。保本价本身不可计算时返回ok=false，避免给出虚假成本底线。
+- 当前位置独立依据市场带判定。低于P25为「低于下限」，P25至P50含端点为「带内低位」，高于P50至P75含上端点为「带内高位」，高于P75为「高于上限」。该位置描述市场位置，建议区间另受成本底线约束。
+- 返回商品、市场、币种、当前价、价格带、保本价、目标价、区间、来源、位置、状态、warnings及rows/csv/markdown。CSV与Markdown复用现有安全工具。函数确定、只读，不替代合规核查或真实需求验证。
+
+固定竞品[60,80,100,120]给出P25=75、中位数90、P75=105。上述成本商品建议75至105，当前价100为带内高位；采购价80时保本价88.89，建议88.89至105；采购价100时成本底线超过市场上沿，返回无可行交集。
+
+### Plus r9修复
+
+- 调价在生成报告前递归校验所有派生数值、净利率百分数及差值。1e-305这类溢出返回计算范围错误；原利润无法表示时保持null并提示数据不足，CSV/Markdown/页面均使用安全结果。
+- 情景与档位先检查长度上限再Array.from展开空槽，稀疏数组严格失败，无BigInt异常。
+- profitStatus依据精确整数利润返回亏损/保本/盈利，独立保留分币保本价警示，并同步页面、CSV、Markdown。即使保本价超上限仍提示精确亏损。
+- 敏感性CSV独立列出最敏感维度、本次扰动维度、情景编号、需求/竞争/物流权重；绝对档位与相对扰动都用decimalUnits整数有理数四舍五入到基点。
+- 市场profitCount采用profits.length，missingProfits给出商品ID及缺价格/采购价/物流/佣金/汇率等原因，页面、CSV和Markdown显示实际有效分母与排除原因。
+
+本轮真实运行node tests/run.js得到TOTAL PASS 371、FAIL_COUNT=0、退出码0，原322项断言完整保留，新增Z01–Z10、B01–B15、PA01–PA12、V40-UI01–V40-UI12，共49项。完整名称和验收输出见HANDOFF顶部。真实浏览器窄屏视觉效果未验证，Node VM页面交互和静态滚动样式已验证。
 
 ## v3.9 调价模拟与权重敏感性
 

@@ -27,3 +27,7 @@ v3.8 继续仅借鉴 Apache Superset（Apache License 2.0）的市场 / 区域�
 ## v3.9 的概念借鉴
 
 v3.9 沿用前文所载 Apache Superset（Apache License 2.0）的假设分析与看板组织思路，以及 Saleor（BSD 3-Clause License）的商品定价和利润运营视图思路。仅借鉴概念，调价、权重情景、报告与页面均在本项目独立实现，未复制第三方代码、文件或素材，未引入第三方运行依赖。
+
+## saleor/saleor 的 v4.0 概念借鉴
+
+v4.0 仅借鉴 Saleor（BSD 3-Clause License）的定价与预算运营概念，沿用前文许可证记录。本项目的预算规则、成本复用、建议区间、报告和页面均独立实现，未复制第三方源代码、文件或素材，未引入第三方运行依赖。
