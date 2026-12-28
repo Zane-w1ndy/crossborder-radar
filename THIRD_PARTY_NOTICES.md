@@ -15,3 +15,11 @@ v3.7 仅借鉴 Apache Superset（Apache License 2.0）的时间序列趋势分�
 ## saleor/saleor
 
 v3.7 仅借鉴 Saleor（BSD 3-Clause License）的商品组合与清单式运营视图思路。许可证已核对官方仓库 LICENSE。本版行动清单规则、计算与界面均独立编码，未复制该项目的代码、文件或素材，未引入其运行依赖。
+
+## inventree/InvenTree
+
+v3.8 仅借鉴 InvenTree（MIT License）的补货与安全库存概念。已读取官方仓库LICENSE确认许可证。本版补货算法、报告与页面均独立编码，未复制该项目代码、文件或素材，未引入其运行依赖。
+
+## apache/superset 的 v3.8 概念借鉴
+
+v3.8 继续仅借鉴 Apache Superset（Apache License 2.0）的市场 / 区域仪表盘对比组织方式。原许可证核对记录保留于上节。市场聚合与页面独立实现，未复制源代码、文件或素材，未引入第三方运行依赖。
