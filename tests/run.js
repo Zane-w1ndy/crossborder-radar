@@ -605,4 +605,74 @@ t("新增P1 穿透切源隔离且选品报告只取当前来源当前商品输�
   const reportA=c.buildScopedSelectionReport({products:[pA],productId:ctx.productId,source:"演示数据",generatedAt:"2026-12-28T00:00:00.000Z",markets:c.DEFAULT_MARKETS,weights:{demand:40,competition:30,logistics:30},competitors:[],tools:tools,sourceId:"demo"});
   assert(reportA.html.includes("物流包装")&&reportA.html.includes("美妆个护")&&reportA.csv.includes("美妆个护"));
 });
+// ===================== Plus r4 最终收敛 2 项回归测试 =====================
+t("r4-P1-1 佣金 0.7999999999999999 的 20% 目标返回不可计算且不出现天文数字",()=>{
+  const mkBad={...m,commissionRate:0.7999999999999999};
+  const r=c.calculateProfit({price:100,purchasePrice:1,weightKg:0,market:mkBad});
+  assert(r.ok&&r.targets[20]===null,JSON.stringify(r));
+  assert(!JSON.stringify(r).includes("9007199254740992"));
+  assert(r.targetCodes[20]==="overflow"&&r.targetReasons[20].includes("超出可计算范围"));
+  const prod={id:"EXT1",name:"极端佣金",marketId:"t",price:100,purchasePrice:1,weightKg:0,demandScore:80,competitorCount:5,riskLevel:"low",sales30:100,rating:4.5};
+  const q=c.buildReportRows([prod],[],[mkBad],"演示数据",{demand:40,competition:30,logistics:30});
+  assert.strictEqual(q.rows[1][q.headers.indexOf("目标价20%")],"超出可计算范围");
+  const html=c.buildHtmlReport({products:[prod],markets:[mkBad],source:"演示数据"});
+  assert(html.includes("超出可计算范围")&&!html.includes("9007199254740992"));
+  const exactZero=c.computeFloorPrice(100,0,0.8,0.2);
+  assert(!exactZero.ok&&exactZero.price===null&&exactZero.code==="unreachable"&&exactZero.reason.includes("无法保本"),JSON.stringify(exactZero));
+  assert.strictEqual(c.ceilCentToMeet(10,()=>false),null,"循环后谓词仍为 false 必须返回不可计算 null");
+});
+t("r4-P1-1 K=1e307 保本价为 null 非 Infinity，费率 0.6 + 佣金 0.5 明确无法保本",()=>{
+  const mk0={...m,commissionRate:0,baseShipping:1e307,perKgFee:0};
+  const r=c.calculateProfit({price:100,purchasePrice:0,weightKg:0,market:mk0});
+  assert(r.ok&&r.breakEvenPrice===null&&!Number.isFinite(r.breakEvenPrice),JSON.stringify(r));
+  assert(r.breakEvenCode==="overflow"&&r.breakEvenReason.includes("超出可计算范围"));
+  const prod={id:"EXT2",name:"巨额成本",marketId:"t",price:100,purchasePrice:0,weightKg:0,demandScore:80,competitorCount:5,riskLevel:"low",sales30:100,rating:4.5};
+  const csv=c.toCsv(c.buildReportRows([prod],[],[mk0],"演示数据",{demand:40,competition:30,logistics:30}).rows);
+  assert(!csv.includes("Infinity")&&csv.includes("超出可计算范围"),csv.slice(0,500));
+  const sumOver=c.computeFloorPrice(100,0.6,0.5,0);
+  assert(!sumOver.ok&&sumOver.price===null&&sumOver.code==="unreachable"&&sumOver.reason.includes("无法保本"));
+});
+t("r4-P1-1 正常保本价与目标价数值保持完全不变",()=>{
+  assert.strictEqual(c.calculateProfit({price:100,purchasePrice:50,weightKg:2,market:m}).targets[20],85.72);
+  const mk0={...m,exchangeRate:1,commissionRate:0,baseShipping:0,perKgFee:0};
+  assert.strictEqual(c.calculateProfit({price:10,purchasePrice:1.000000000001,weightKg:0,market:mk0}).breakEvenPrice,1.01);
+  assert(85.71*0.7<60);
+});
+t("r4-P1-2 旧版未分域评论类目迁移到首商品作用域并备份，自动保存往返不丢失",()=>{
+  const legacyText="旧版评论全文：包装破损质量差，原样保留",legacyCat="pet";
+  const legacyStore={penetrate:{productId:null,reviewText:legacyText,category:legacyCat}},ctx={sourceId:"demo",products:[{id:"P-FIRST"}]};
+  const migrated=c.migrateToolsObject(legacyStore,ctx);
+  const scoped=c.getPenetrateInput(migrated,"demo","P-FIRST");
+  assert.strictEqual(scoped.reviewText,legacyText);assert.strictEqual(scoped.category,legacyCat);
+  assert.strictEqual(migrated.penetrate.legacyBackup.length,1);
+  assert.strictEqual(migrated.penetrate.legacyBackup[0].reviewText,legacyText);
+  assert.strictEqual(migrated.penetrate.legacyBackup[0].category,legacyCat);
+  // 模拟初始化后 renderPenetrate 自动 saveTools 写回 localStorage，再加载并再次保存
+  const autoSaved=JSON.stringify(migrated);
+  const reloaded=c.migrateToolsObject(JSON.parse(autoSaved),ctx);
+  const againSaved=JSON.stringify(reloaded);
+  assert(againSaved.includes(legacyText)&&againSaved.includes(legacyCat),"序列化往返后旧评论与类目仍在结果中");
+  assert.strictEqual(reloaded.penetrate.legacyBackup.length,1,"迁移幂等不重复追加备份");
+  assert.strictEqual(c.getPenetrateInput(reloaded,"demo","P-FIRST").reviewText,legacyText);
+});
+t("r4-P1-2 带明确来源与商品 ID 的旧输入归入该来源商品作用域且不串入当前区",()=>{
+  const legacy={penetrate:{productId:"IMP-OLD-1",sourceId:"imported",reviewText:"已导入区旧评论-尺寸偏小",category:"electronics"}};
+  const migrated=c.migrateToolsObject(legacy,{sourceId:"demo",products:[{id:"DEMO-1"}]});
+  const inImported=c.getPenetrateInput(migrated,"imported","IMP-OLD-1"),inDemo=c.getPenetrateInput(migrated,"demo","DEMO-1");
+  assert.strictEqual(inImported.reviewText,"已导入区旧评论-尺寸偏小");
+  assert.strictEqual(inImported.category,"electronics");
+  assert.strictEqual(inDemo.reviewText,"");
+  assert.strictEqual(migrated.penetrate.legacyBackup[0].sourceId,"imported");
+});
+t("r4-P1-2 无商品可归属时旧输入完整存入 unassigned 与 legacyBackup 且不被清空",()=>{
+  const legacy={penetrate:{reviewText:"暂无商品时的旧评论-异味刺鼻",category:"baby"}},ctx={sourceId:"demo",products:[]};
+  const m1=c.migrateToolsObject(legacy,ctx);
+  assert.strictEqual(m1.penetrate.unassigned.length,1);
+  assert.strictEqual(m1.penetrate.unassigned[0].reviewText,"暂无商品时的旧评论-异味刺鼻");
+  assert.strictEqual(m1.penetrate.legacyBackup[0].assigned,false);
+  const m2=c.migrateToolsObject(JSON.parse(JSON.stringify(m1)),ctx);
+  assert.strictEqual(m2.penetrate.unassigned.length,1);
+  assert.strictEqual(m2.penetrate.unassigned[0].category,"baby");
+  assert(JSON.stringify(m2.penetrate).includes("暂无商品时的旧评论-异味刺鼻"));
+});
 console.log("TOTAL PASS "+pass);if(process.exitCode)process.exit(process.exitCode);
