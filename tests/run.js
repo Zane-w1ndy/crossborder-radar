@@ -2028,4 +2028,204 @@ t("U3 离线复制回退选中全文",()=>{
   assert.strictEqual(element("#pnPreview").open,true);assert.match(selected,/^# 选品诊断/);
   assert.match(selected,/演示数据/);assert.match(element("#toast").textContent,/手动复制/)
 });
+// v3.5：直接调用导出的自检逻辑，页面测试复用真实的迁移和恢复入口。
+function healthCodes(s){return Array.from(c.diagnoseDataHealth(s).issues,x=>x.code)}
+t("H01 默认状态零异常，两个来源均计入且不写入",()=>{
+  const s=c.defaultState(),initial=c.diagnoseDataHealth(s);
+  assert.deepStrictEqual({...initial.counts},{markets:8,products:4,competitors:0,snapshots:0,errors:0,warnings:0,total:0});
+  assert.strictEqual(initial.healthy,true);assert.strictEqual(initial.issues.length,0);
+  assert.match(c.healthReportMarkdown(initial),/未发现异常/);
+  s.sources.imported.competitors.push({...comp,market:" US ",currency:" usd ",sales:"0e-500",ratingCount:"1.20e2"});
+  c.ensureTodaySnapshot(s,"demo",when);
+  function freeze(x){if(x&&typeof x==="object"){Object.freeze(x);Object.values(x).forEach(freeze)}}
+  const before=JSON.stringify(s);freeze(s);
+  const r=c.diagnoseDataHealth(s);
+  assert.deepStrictEqual({...r.counts},{markets:8,products:4,competitors:1,snapshots:4,errors:0,warnings:0,total:0});
+  assert.strictEqual(r.healthy,true);assert.strictEqual(JSON.stringify(s),before);
+});
+t("H02 市场 ID 归一冲突与非法 ID，拒绝乱选币种",()=>{
+  const s=c.defaultState(),m=s.markets[0];
+  s.sources.demo.competitors=[{...comp,currency:"JPY"}];
+  s.markets.push({...m,id:" US ",currency:"JPY"},{...m,id:" "},{...m,id:"中".repeat(41)},{...m,id:12});
+  const before=JSON.stringify(s),r=c.diagnoseDataHealth(s);
+  assert.deepStrictEqual(Array.from(r.issues,x=>x.code),["MARKET_CONFLICT",...Array(3).fill("MARKET_ID_INVALID")]);
+  assert.strictEqual(r.counts.errors,4);assert.strictEqual(r.issues[0].location,"markets[8].id");
+  assert.match(r.issues[0].message,/us.*markets\[0\]/);assert.strictEqual(JSON.stringify(s),before);
+  s.markets[8].currency="USD";assert.strictEqual(healthCodes(s)[0],"MARKET_CONFLICT");
+});
+t("H03 迁移后的隔离提示保留原档位置且不污染备份",()=>{
+  const s=c.defaultState();
+  s.markets.push({...s.markets[0],id:"US",currency:"GBP"});
+  s.sources.imported.competitors.push({...comp,market:"jp",currency:"USD"});
+  const migrated=c.migrateState(s),before=JSON.stringify(migrated),r=c.diagnoseDataHealth(migrated);
+  assert(!before.includes("marketIssues"));
+  assert.deepStrictEqual(Array.from(r.issues,x=>x.code),Array(3).fill("MARKET_QUARANTINED"));
+  assert.match(r.issues[0].message,/冲突/);assert.match(r.issues[1].location,/markets\[8\]/);
+  assert.match(r.issues[2].location,/sources\.imported\.competitors\[0\].*I1/);
+  assert.strictEqual(JSON.stringify(migrated),before);assert.strictEqual(migrated.marketIssues.length,3);
+});
+t("H04 缺币种与异币分级，修复后复检清零",()=>{
+  const s=c.defaultState(),a={...comp},b={...comp,market:"gb",currency:"usd"};
+  s.sources.demo.competitors=[a];s.sources.imported.competitors=[b];
+  const r=c.diagnoseDataHealth(s);
+  assert.strictEqual(r.healthy,false);
+  assert.deepStrictEqual([r.counts.total,r.counts.errors,r.counts.warnings],[2,1,1]);
+  assert.deepStrictEqual(Array.from(r.issues,x=>[x.code,x.severity]),[["CURRENCY_MISMATCH","error"],["CURRENCY_MISSING","warning"]]);
+  assert.match(r.issues[0].suggestion,/GBP/);assert.match(r.issues[1].location,/演示数据.*I1.*currency/);
+  a.currency="  ";assert.strictEqual(healthCodes(s)[1],"CURRENCY_MISSING");
+  a.currency="usd";b.currency=" GBP ";assert.strictEqual(c.diagnoseDataHealth(s).healthy,true);
+  assert.match(c.healthReportMarkdown(c.diagnoseDataHealth(s)),/未发现异常/);
+});
+t("H05 计数拒绝小数、下溢、超界和空值，保留安全边界",()=>{
+  const s=c.defaultState(),p=s.sources.demo.products[0];
+  Object.assign(p,{sales30:"1.00000000000000001",ratingCount:null,competitorCount:"9007199254740992"});
+  s.sources.imported.competitors=[{...comp,currency:"USD",sales:"1e-500",ratingCount:-1}];
+  const r=c.diagnoseDataHealth(s);
+  assert.deepStrictEqual([r.counts.errors,r.counts.warnings],[4,1]);
+  assert.deepStrictEqual(Array.from(r.issues,x=>[x.location.split(".").pop(),x.code]),[
+    ["sales30","COUNT_INVALID"],["competitorCount","COUNT_INVALID"],["sales","COUNT_INVALID"],
+    ["ratingCount","COUNT_INVALID"],["ratingCount","COUNT_MISSING"]]);
+  Object.assign(p,{sales30:0,ratingCount:"9007199254740991",competitorCount:"1.2e1"});
+  Object.assign(s.sources.imported.competitors[0],{sales:"0e-500",ratingCount:0});
+  assert.deepStrictEqual(healthCodes(s),[]);
+});
+t("H06 售价、采购价与竞品价格按各自十进制范围检查",()=>{
+  const s=c.defaultState(),p=s.sources.demo.products[0],a={...comp,currency:"USD",price:null};
+  s.sources.demo.competitors=[a];p.price=0;p.purchasePrice="-1";
+  assert.deepStrictEqual(healthCodes(s),["PRICE_INVALID","PRICE_INVALID","PRICE_MISSING"]);
+  p.price=null;p.purchasePrice=0;a.price="0x10";
+  assert.deepStrictEqual(healthCodes(s),["PRICE_INVALID","PRICE_MISSING"]);
+  p.price="1.25e2";a.price="1e-500";assert.deepStrictEqual(healthCodes(s),["PRICE_INVALID"]);
+  a.price=0;assert.deepStrictEqual(healthCodes(s),[]);
+});
+t("H07 旧键首尾空格与重复别名，保留内部空格及前导零",()=>{
+  const s=c.defaultState(),row={...comp,productId:" 001 A ",currency:"USD","评分数":7};
+  s.sources.imported.competitors=[row];
+  const r=c.diagnoseDataHealth(s);
+  assert.deepStrictEqual(Array.from(r.issues,x=>x.code),["ALIAS_CONFLICT","PRODUCT_ID_SPACE"]);
+  assert.match(r.issues[0].message,/ratingCount.*评分数/);
+  assert.match(r.issues[1].location,/001 A .*competitors\[0\]\.productId/);assert.strictEqual(row.productId," 001 A ");
+  delete row["评分数"];row.productId="001 A";
+  assert.deepStrictEqual(healthCodes(s),[]);
+});
+t("H08 商品与竞品缺市场引用，补建后不误报",()=>{
+  const s=c.defaultState();s.sources.demo.products[0].marketId=" zz ";
+  s.sources.imported.competitors=[{...comp,market:"ZZ",currency:"USD"}];
+  const r=c.diagnoseDataHealth(s);
+  assert.deepStrictEqual(Array.from(r.issues,x=>x.code),["MARKET_MISSING","MARKET_MISSING"]);
+  assert.match(r.issues[0].location,/demo\.products\[0\]\.marketId/);
+  assert.match(r.issues[1].location,/imported\.competitors\[0\]\.market$/);
+  s.markets.push({...s.markets[0],id:"zz"});assert.deepStrictEqual(healthCodes(s),[]);
+});
+t("H09 空快照、跨来源孤儿、无效日期及指标可定位",()=>{
+  const s=c.defaultState(),id=s.sources.demo.products[0].id;
+  const z={date:"2026-12-27",productId:id,price:10,sales:0,rating:4,source:"demo"};
+  s.sources.demo.snapshots=[null,{}, {...z,sales:null,price:null,rating:null},
+    {...z,date:"2026-02-29",sales:"0.2",price:-5}];
+  s.sources.imported.snapshots=[{...z,source:"imported"}];
+  const r=c.diagnoseDataHealth(s);
+  assert.strictEqual(r.counts.snapshots,5);
+  assert.deepStrictEqual(Array.from(r.issues,x=>x.code),["SNAPSHOT_DATE_INVALID","PRICE_INVALID","COUNT_INVALID",
+    "SNAPSHOT_ORPHAN","SNAPSHOT_EMPTY","SNAPSHOT_EMPTY","SNAPSHOT_EMPTY"]);
+  assert.match(r.issues[3].location,/imported\.snapshots\[0\]\.productId/);
+  s.sources.imported.snapshots=[];s.sources.demo.snapshots=[z];
+  assert.deepStrictEqual(healthCodes(s),[]);
+});
+t("H10 仅最新快照超过 30 天报警，未初始化来源免报",()=>{
+  const s=c.defaultState(),b=s.sources.demo;
+  b.updatedAt="2026-12-31T07:00:00Z";assert.deepStrictEqual(healthCodes(s),["SNAPSHOTS_EMPTY"]);
+  const z={productId:b.products[0].id,date:"2026-11-30",price:10,sales:0,rating:4,source:"demo"};
+  b.snapshots=[z,{...z,date:"2025-01-01"}];
+  const r=c.diagnoseDataHealth(s);assert.strictEqual(r.counts.total,1);
+  assert.strictEqual(r.issues[0].code,"SNAPSHOT_STALE");assert.match(r.issues[0].message,/31 天/);
+  assert.match(r.issues[0].location,/snapshots\[0\]/);
+  b.snapshots.unshift({...z,date:"2026-12-01"});assert.deepStrictEqual(healthCodes(s),[]);
+});
+t("H11 快照按 UTF-8 体积和条数预警，临界值不误报",()=>{
+  const s=c.defaultState(),b=s.sources.demo,z={productId:b.products[0].id,date:"2026-12-27",price:12,sales:0,rating:5,source:"demo",notes:""};
+  b.snapshots=[z];
+  const bytes=c.MAX_IMPORT_BYTES-Buffer.byteLength(JSON.stringify(b.snapshots));
+  z.notes="测".repeat(Math.floor(bytes/3))+"a".repeat(bytes%3);
+  assert.strictEqual(Buffer.byteLength(JSON.stringify(b.snapshots)),5242880);assert.deepStrictEqual(healthCodes(s),[]);
+  z.notes+="x";assert.deepStrictEqual(healthCodes(s),["SNAPSHOTS_LARGE"]);
+  delete z.notes;
+  b.snapshots=Array.from({length:10000},(_,i)=>({...z,date:new Date(when-(i+1)*86400000).toISOString().slice(0,10)}));
+  assert.deepStrictEqual(healthCodes(s),[]);
+  b.snapshots.push(z);const r=c.diagnoseDataHealth(s);
+  assert.strictEqual(r.counts.total,1);assert.match(r.issues[0].message,/10001 条/);
+});
+t("H12 权重检查拒绝进制前缀与错误合计，接受精确小数",()=>{
+  const s=c.defaultState(),weights=s.settings.weights;
+  weights.demand="0x28";assert.deepStrictEqual(healthCodes(s),["WEIGHTS_INVALID"]);
+  weights.demand=39.99;assert.deepStrictEqual(healthCodes(s),["WEIGHTS_INVALID"]);
+  weights.competition=30.01;assert.deepStrictEqual(healthCodes(s),[]);
+});
+t("H13 Markdown 按严重级别分组并转义全部动态字段",()=>{
+  const payload="a|b\r\n# 伪标题\u2028[跳转](x) <img> &lt; \\*";
+  const item={code:payload,severity:"warning",message:payload,location:payload,suggestion:payload};
+  const report={issues:[item,{...item,severity:"error",code:"E1",message:"异常价格",location:"商品",suggestion:"核对售价"}]};
+  const before=JSON.stringify(report),text=c.healthReportMarkdown(report);
+  assert.strictEqual(JSON.stringify(report),before);
+  assert.deepStrictEqual(text.split("\n").filter(l=>l.startsWith("## ")),["## 错误（1）","## 警告（1）"]);
+  assert(text.indexOf("异常价格")<text.indexOf("伪标题"));
+  assert.strictEqual(text.split("a\\|b \\# 伪标题 \\[跳转\\]\\(x\\) &lt;img&gt; &amp;lt;").length-1,4);
+  assert.doesNotMatch(text,/[<>\r\u2028]|(?<!\\)[|\[]/);
+});
+t("H14 设置摘要转义，预览、复制、下载一致且不写存储",()=>{
+  const s=c.defaultState();
+  s.sources.imported.competitors=[{...comp,productId:"A<img>|[x]"}];
+  let copied="";
+  const {element,downloads,storage}=reviewPage(s,undefined,undefined,{navigator:{clipboard:{writeText(x){copied=x}}}});
+  const writes=storage.writes.slice(),before=storage.getItem(key);
+  const panel=element(".wrap").innerHTML;
+  assert.match(panel,/id="view-settings"[\s\S]*离线数据健康度自检[\s\S]*复制报告[\s\S]*下载报告/);
+  element("#healthCheck").onclick();
+  assert.match(element("#healthSummary").innerHTML,/错误 0.*警告 1.*竞品 1 条/);
+  assert.match(element("#healthIssues").innerHTML,/A&lt;img&gt;.*imported/);
+  assert.doesNotMatch(element("#healthIssues").innerHTML,/<img>/);
+  const preview=element("#healthPreview");preview.open=true;preview.ontoggle();
+  element("#healthCopy").onclick();element("#healthDownload").onclick();
+  assert.match(copied,/A&lt;img&gt;\\\|\\\[x\\\]/);
+  assert.strictEqual(copied,element("#healthMarkdown").value);assert.strictEqual(downloads[0].text,copied);
+  assert.match(downloads[0].name,/^crossborder-health-\d{4}-\d{2}-\d{2}\.md$/);
+  assert.deepStrictEqual(storage.writes,writes);assert.strictEqual(storage.getItem(key),before);
+});
+t("H15 首屏 20 项，离线复制回退选中完整 21 项",()=>{
+  const s=c.defaultState();
+  s.sources.demo.competitors=Array.from({length:21},(_,i)=>({...comp,productId:"sample"+(i+1)}));
+  const {element}=reviewPage(s),area=element("#healthMarkdown");
+  element("#healthCheck").onclick();
+  const list=element("#healthIssues").innerHTML;
+  assert.strictEqual(list.split('class="health-row"').length-1,20);assert(!list.includes("sample21"));
+  let selected="";area.focus=()=>{};area.select=()=>{selected=area.value};element("#healthCopy").onclick();
+  assert.strictEqual(element("#healthPreview").open,true);assert.match(selected,/## 警告（21）/);
+  assert.match(selected,/sample21/);assert.match(element("#toast").textContent,/手动复制/);
+});
+t("H16 恢复健康备份后清空隔离提示和旧报告",()=>{
+  const s=c.defaultState();s.markets.push({...s.markets[0],id:" US ",currency:"JPY"});
+  const page=filePage(s),el=page.element;
+  el("#healthPreview").open=true;el("#healthCheck").onclick();
+  assert.match(el("#healthIssues").innerHTML,/市场 ID 冲突/);
+  assert.match(el("#healthMarkdown").value,/隔离前/);
+  loadJsonFile(page,"#stateFile",JSON.stringify(c.defaultState()));
+  assert.match(el("#healthSummary").innerHTML,/未发现异常/);assert.strictEqual(el("#healthIssues").innerHTML,"");
+  el("#healthDownload").onclick();
+  assert.match(page.downloads[0].text,/未发现异常/);assert.doesNotMatch(page.downloads[0].text,/冲突|隔离前/);
+  assert.strictEqual(el("#healthMarkdown").value,page.downloads[0].text);
+});
+t("H17 市场缺币种不推断异币，空编号与非法币种分别定位",()=>{
+  const s=c.defaultState(),row={...comp,currency:"JPY"};
+  s.sources.imported.competitors=[row];s.markets[0].currency=null;
+  assert.deepStrictEqual(healthCodes(s),["MARKET_INVALID"]);
+  s.markets[0].currency="JPY";row.productId="  ";row.currency=1;
+  assert.deepStrictEqual(healthCodes(s),["CURRENCY_INVALID","PRODUCT_ID_INVALID"]);
+  row.productId="012 3";row.currency="JPY";assert.deepStrictEqual(healthCodes(s),[]);
+});
+t("H18 不可序列化的快照计数不打断后续来源检查",()=>{
+  const s=c.defaultState(),b=s.sources.demo;
+  b.snapshots.push({productId:b.products[0].id,date:"2026-12-27",price:5,sales:9007199254740992n,rating:4,source:"demo"});
+  s.sources.imported.competitors=[comp];
+  assert.deepStrictEqual(healthCodes(s),["SNAPSHOT_FORMAT","COUNT_INVALID","CURRENCY_MISSING"]);
+  assert.strictEqual(b.snapshots[0].sales,9007199254740992n);
+});
 console.log("TOTAL PASS "+pass);if(process.exitCode)process.exit(process.exitCode);
