@@ -7,3 +7,11 @@
 本项目没有引入第三方运行时依赖。市场参数是本地演示配置，不代表任何平台的官方费率或实时汇率。
 
 MIT 许可原文应以 shopee-analyzer 项目随附的 LICENSE 文件为准。本项目没有复制该项目的源代码。
+
+## apache/superset
+
+v3.7 仅借鉴 Apache Superset（Apache License 2.0）的时间序列趋势分析与看板组织思路。许可证已核对官方仓库 LICENSE.txt。本版回归计算、报告及界面均独立编码，未复制该项目的代码、文件或素材，未引入其运行依赖。
+
+## saleor/saleor
+
+v3.7 仅借鉴 Saleor（BSD 3-Clause License）的商品组合与清单式运营视图思路。许可证已核对官方仓库 LICENSE。本版行动清单规则、计算与界面均独立编码，未复制该项目的代码、文件或素材，未引入其运行依赖。

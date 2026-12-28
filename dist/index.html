@@ -2049,6 +2049,131 @@ function simulateCampaign(state,productId,params){
     netProfit:pr.netProfit,netMargin:pr.netMargin,breakEvenPrice:pr.breakEvenPrice,belowBreakEven:pr.negativeGrossMargin,
     ...ads,...goal}
 }
+// v3.7 两种只读报告共用当前来源查询，沿用重复 ID 的拒绝契约。
+function decisionScope(state){
+  var source=state?.activeSource,bucket=state?.sources?.[source],errors=[],items=[],scope=selectionScope(state);
+  if(!["demo","imported"].includes(source)||!record(bucket)||!Array.isArray(bucket.products))errors.push("当前来源或商品列表无效");
+  else for(var p of bucket.products){
+    var found=scope.lookup(p?.id);
+    if(found.error)errors.push(found.error);else items.push(found)
+  }
+  return{bucket,items,errors,source:scope.source}
+}
+function decisionFailure(errors){return{ok:false,errors,rows:[],csv:"",markdown:"",message:errors.join("；")}}
+var FORECAST_METRICS=[{key:"price",label:"价格"},{key:"sales",label:"近30天销量"},{key:"rating",label:"评分"}];
+// x 为距本指标首个有效日的自然日数。同日复用 aggregateSnapshots 的两位小数均值，缺日不补值。
+function forecastSnapshots(state,options={}){
+  var scope=decisionScope(state),errors=scope.errors.slice();
+  if(!record(options))return decisionFailure(["预测选项必须是对象"]);
+  var days=options.days===undefined?30:options.days,minSamples=options.minSamples===undefined?3:options.minSamples;
+  if(!Number.isSafeInteger(days)||days<=0||days>3660)errors.push("周期 days 必须为 1 至 3660 的整数");
+  if(!Number.isSafeInteger(minSamples)||minSamples<3||minSamples>3660)errors.push("最少样本 minSamples 必须为 3 至 3660 的整数");
+  var productId=options.productId??"",labels=options.metricLabels??{};
+  if(typeof productId!=="string")errors.push("商品 ID 必须为字符串");
+  else if(productId&&!scope.items.some(x=>x.product.id===productId))errors.push("当前来源不存在所选商品");
+  if(!record(labels)||Object.keys(labels).some(k=>!FORECAST_METRICS.some(m=>m.key===k)||typeof labels[k]!=="string"||!labels[k].trim()))errors.push("指标名称仅接受 price、sales、rating 的非空文本");
+  if(Object.keys(options).some(k=>!["days","minSamples","productId","endDate","metricLabels"].includes(k)))errors.push("存在不支持的预测选项");
+  var endDate=options.endDate===undefined?"":dateOnly(options.endDate);
+  if(options.endDate!==undefined&&(typeof options.endDate!=="string"||endDate!==options.endDate))errors.push("窗口终点 endDate 须为有效 YYYY-MM-DD 日期");
+  if(errors.length)return decisionFailure(errors);
+  var items=scope.items.filter(x=>!productId||x.product.id===productId),ids=new Set(items.map(x=>x.product.id));
+  var snaps=(Array.isArray(scope.bucket.snapshots)?scope.bucket.snapshots:[]).flatMap(function(s){
+    var date=dateOnly(s?.date);if(!date||!ids.has(s?.productId))return[];
+    var price=parseDecimalNumber(s.price),rating=parseDecimalNumber(s.rating),sales=parseCountValue(s.sales)??null;
+    var row={productId:s.productId,date,price:price!==null&&price>=0?price:null,sales,rating:rating!==null&&rating>=0&&rating<=5?rating:null};
+    return FORECAST_METRICS.some(m=>row[m.key]!==null)?[row]:[]
+  });
+  if(!endDate)endDate=snaps.reduce((last,s)=>s.date>last?s.date:last,"");
+  var endTime=endDate?Date.parse(endDate+"T00:00:00Z"):null,startTime=endTime===null?null:endTime-(days-1)*86400000;
+  snaps=snaps.filter(s=>Date.parse(s.date+"T00:00:00Z")>=startTime&&Date.parse(s.date+"T00:00:00Z")<=endTime);
+  var rows=[],warnings=[];
+  for(var item of items){
+    var p=item.product,own=snaps.filter(s=>s.productId===p.id);
+    // 逐有效日调用既有聚合器，避免生成缺日的零值或依赖本机夏令时。
+    var daily=Array.from(new Set(own.map(s=>s.date))).sort().map(d=>aggregateSnapshots(own,1,Date.parse(d+"T00:00:00Z"),p.id)[0]);
+    for(var metric of FORECAST_METRICS){
+      var points=daily.filter(d=>finite(d[metric.key])).map(d=>({date:d.date,value:d[metric.key]}));
+      var n=points.length,row={productId:p.id,name:String(p.name??p.id),marketId:p.marketId??"",market:String(item.market?.name??p.marketId??""),
+        currency:metric.key==="price"?item.market?.currency??"":"",metric:metric.key,label:labels[metric.key]??metric.label,sampleCount:n,
+        startDate:points[0]?.date??null,endDate:points[n-1]?.date??null,slope:null,intercept:null,rSquared:null,predictionDate:null,predictionValue:null,
+        status:"insufficient",message:"样本不足，至少需要 "+minSamples+" 个有效日期",warnings:[],points};
+      if(n>=minSamples){
+        var first=Date.parse(row.startDate+"T00:00:00Z"),xs=points.map(d=>(Date.parse(d.date+"T00:00:00Z")-first)/86400000);
+        var mx=xs.reduce((s,x)=>s+x/n,0),base=points[0].value,my=base+points.reduce((s,d)=>s+(d.value-base)/n,0),xx=0,xy=0,yy=0;
+        points.forEach(function(d,i){var dx=xs[i]-mx,dy=d.value-my;xx+=dx*dx;xy+=dx*dy;yy+=dy*dy});
+        if(xx>0){
+          var slope=xy/xx,intercept=my-slope*mx,next=xs[n-1]+1,prediction=slope*next+intercept;
+          var residual=points.reduce((s,d,i)=>s+Math.pow(d.value-(slope*xs[i]+intercept),2),0);
+          var fit=yy===0?null:Math.max(0,Math.min(1,1-residual/yy));
+          var nextDate=dateOnly(first+next*86400000);
+          if([slope,intercept,prediction].every(finite)&&(fit===null||finite(fit))&&nextDate){
+            Object.assign(row,{slope,intercept,rSquared:fit,predictionDate:nextDate,predictionValue:prediction,status:"ok",message:"预测下一自然日；截距以首个有效日为 x=0"});
+            if(prediction<0)row.warnings.push("负预测值，已保留数学结果；非负指标不可直接据此决策")
+          }else{row.status="unavailable";row.message="数值或日期超出可计算范围，无法预测"}
+        }else row.message="日期无变化，无法预测"
+      }
+      row.warnings.forEach(w=>warnings.push(row.productId+" · "+row.label+" · "+w));rows.push(row)
+    }
+  }
+  var message=rows.length?"按商品独立拟合；销量为近30天销量快照均值；价格不换汇。":"暂无商品，无法预测";
+  var csvRows=[["来源","商品ID","商品名","市场","指标","币种","样本数","起始日","结束日","每日斜率","截距","R²","预测日期","预测值","状态","说明","警示"]];
+  rows.forEach(r=>csvRows.push([scope.source,r.productId,r.name,r.market,r.label,r.currency,r.sampleCount,r.startDate,r.endDate,r.slope,r.intercept,r.rSquared,r.predictionDate,r.predictionValue,r.status,r.message,r.warnings.join("；")]));
+  var md=["# 趋势预测","",markdownText(scope.source)+" · "+markdownText(message),"","窗口终点 "+markdownText(endDate||"无有效快照")+"，周期 "+days+" 天，最少样本 "+minSamples+" 个日期。","","斜率按自然日计算，截距以每项首个有效日为 x=0；水平线 R² 无定义。","","| 商品 / ID | 市场 / 币种 | 指标 | 样本 | 日期范围 | 每日斜率 | 截距 | R² | 预测日期 | 预测值 | 说明 |","| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |"];
+  rows.forEach(r=>md.push("| "+[r.name+" / "+r.productId,r.market+" / "+r.currency,r.label,r.sampleCount,(r.startDate??"—")+" 至 "+(r.endDate??"—"),r.slope??"无法预测",r.intercept??"无法预测",r.rSquared??"未定义",r.predictionDate??"无法预测",r.predictionValue??"无法预测",[r.message].concat(r.warnings).join("；")].map(markdownText).join(" | ")+" |"));
+  return{ok:true,errors:[],source:scope.source,days,minSamples,endDate:endDate||null,rows,warnings,message,csv:toCsv(csvRows),markdown:md.join("\n")}
+}
+// 一商品一行，汇总原因并取最高优先级。P0=高风险/亏损；P1=数据不足/净利率<20%/低评分/中风险/高于P75。
+// 低评分沿用既有档位下限（加权55、规则60）；非通用品类仅给 P2 复核提示，无其他原因则 P2 常规观察。
+// 固定顺序为级别、所选完整分值、ID 全部升序；缺分值在同级末尾。无可用经营字段的商品不分档。
+function buildActionList(state,options={}){
+  var scope=decisionScope(state),errors=scope.errors.slice();
+  if(!record(options))return decisionFailure(["行动清单选项必须是对象"]);
+  var marketId=options.marketId??"",level=options.level??"",scoreMode=options.scoreMode??"weighted";
+  var rawWeights=options.weights===undefined?state?.settings?.weights:options.weights;
+  var weights=record(rawWeights)&&["demand","competition","logistics"].every(k=>parseDecimalNumber(rawWeights[k])!==null)?parseWeights(rawWeights):null;
+  if(!weights)errors.push(WEIGHT_ERROR);
+  if(typeof marketId!=="string")errors.push("市场筛选必须为字符串");
+  if(!["","P0","P1","P2"].includes(level))errors.push("级别筛选仅接受 P0、P1、P2");
+  if(!["weighted","rule"].includes(scoreMode))errors.push("评分模式仅接受 weighted 或 rule");
+  if(Object.keys(options).some(k=>!["marketId","level","scoreMode","weights"].includes(k)))errors.push("存在不支持的行动清单选项");
+  if(errors.length)return decisionFailure(errors);
+  var rows=[],excluded=0,markets=Array.isArray(state.markets)?state.markets:[],competitors=scope.bucket.competitors;
+  for(var item of scope.items){
+    var p=item.product,m=item.market;if(marketId&&marketKey(p.marketId)!==marketKey(marketId))continue;
+    if(!["price","purchasePrice","weightKg","sales30","rating","demandScore","competitorCount"].some(k=>p[k]!==null)&&!["low","medium","high"].includes(p.riskLevel)){excluded++;continue}
+    var result=evaluateProduct(p,m,weights),pr=result.profit,ws=result.weighted,rs=result.rule,reasons=[];
+    function reason(code,priority,message,action){reasons.push({code,level:priority,message,action})}
+    if(p.riskLevel==="high")reason("HIGH_RISK","P0","商品风险等级为高","优先核实风险来源与准入材料，再决定投放和备货");
+    if(pr.ok&&pr.negativeGrossMargin)reason("NEGATIVE_PROFIT","P0","广告前单件净利为负","复核采购和物流成本，参考保本价与20%目标价调整方案");
+    if(!pr.ok||!ws.ok||!rs.ok){
+      var missing=rs.pendingItems.slice();if(!ws.ok)missing.push(ws.message);if(!pr.ok)missing.push(pr.message);
+      reason("DATA_INSUFFICIENT","P1","数据不足，完整评分或利润暂不可得（"+missing.filter(Boolean).join("、")+"）","补全缺失字段和市场参数后重算；缺项不按零分处理")
+    }
+    if(pr.ok&&!pr.negativeGrossMargin&&pr.netMargin<.2)reason("LOW_MARGIN","P1","广告前净利率低于20%","参考20%目标价评估调价、议价与物流优化");
+    if(ws.ok&&ws.score<WEIGHT.B)reason("LOW_WEIGHTED_SCORE","P1","加权分低于55分","按需求、竞争、物流维度核查低分原因");
+    if(rs.ok&&rs.score<RULE.cautious)reason("LOW_RULE_SCORE","P1","完整规则分低于60分","复核规则明细，控制测款和库存规模");
+    if(p.riskLevel==="medium")reason("MEDIUM_RISK","P1","商品风险等级为中","补充风险证据并安排复核");
+    var band=competitorPriceBands(competitors,p,markets).current;
+    if(band?.position==="高于 P75")reason("ABOVE_PRICE_BAND","P1","售价高于同市场同币种竞品P75","核实差异化卖点与价格带，结合保本价评估调价");
+    var tags=complianceTags(inferCategory(p.name));
+    if(!tags.fallback)reason("COMPLIANCE_REVIEW","P2",tags.label+"通用品类提示，待核实","核对"+tags.cert.join("、")+"；仅为复核提醒");
+    if(!reasons.length)reason("ROUTINE_REVIEW","P2","当前规则未触发高优先事项","持续记录快照并复核销量、成本与通用准入材料");
+    var priority=reasons.reduce((v,r)=>r.level<v?r.level:v,"P2"),chosen=scoreMode==="weighted"?ws:rs;
+    if(level&&priority!==level)continue;
+    rows.push({productId:p.id,name:String(p.name??p.id),marketId:p.marketId??"",market:String(m?.name??p.marketId??""),currency:m?.currency??"",
+      level:priority,scoreMode,score:chosen.ok?chosen.score:null,grade:chosen.ok?chosen.grade:null,weightedScore:ws.ok?ws.score:null,ruleScore:rs.ok?rs.score:null,
+      netMargin:pr.ok?pr.netMargin:null,netProfit:pr.ok?pr.netProfit:null,breakEvenPrice:pr.ok?pr.breakEvenPrice:null,targetPrice:pr.ok?pr.targets[20]:null,
+      position:band?.position??null,reasons,reasonCodes:reasons.map(r=>r.code),actions:reasons.map(r=>r.action)})
+  }
+  rows.sort((a,b)=>a.level<b.level?-1:a.level>b.level?1:(a.score===null?Infinity:a.score)-(b.score===null?Infinity:b.score)||(a.productId<b.productId?-1:a.productId>b.productId?1:0));
+  var counts={P0:0,P1:0,P2:0};rows.forEach(r=>counts[r.level]++);
+  var message=rows.length?"按固定规则生成，分档计数随筛选更新。":excluded?"数据不足，暂无可分档商品；请先补充经营字段。":"当前筛选暂无可用商品。";
+  var csvRows=[["来源","级别","商品ID","商品名","市场","币种","评分模式","分值","档位","规则分","加权分","净利率%","单件净利","保本价","20%目标价","竞品定位","原因编码","中文说明","建议动作"]];
+  rows.forEach(r=>csvRows.push([scope.source,r.level,r.productId,r.name,r.market,r.currency,r.scoreMode,r.score??"未评分（数据不足）",r.grade??"未评级",r.ruleScore??"未评分",r.weightedScore??"未评分",r.netMargin===null?"":r2(r.netMargin*100),r.netProfit,r.breakEvenPrice,r.targetPrice,r.position??"数据不足",r.reasonCodes.join("；"),r.reasons.map(x=>x.message).join("；"),r.actions.join("；")]));
+  var md=["# 选品行动清单","",markdownText(scope.source)+" · "+markdownText(message),"","P0 "+counts.P0+" / P1 "+counts.P1+" / P2 "+counts.P2+"；全缺数据未分档 "+excluded+" 件。","","按级别、完整分值、ID升序；同级缺分值排末尾。通用合规提示须另行核实。","","| 级别 | 商品 / ID | 市场 / 币种 | 分值 / 档位 | 保本价 / 20%目标价 | 原因编码 | 触发说明 | 建议动作 |","| --- | --- | --- | --- | --- | --- | --- | --- |"];
+  rows.forEach(r=>md.push("| "+[r.level,r.name+" / "+r.productId,r.market+" / "+r.currency,(r.score??"未评分（数据不足）")+" / "+(r.grade??"未评级"),(r.breakEvenPrice??"数据不足")+" / "+(r.targetPrice??"数据不足"),r.reasonCodes.join("；"),r.reasons.map(x=>x.message).join("；"),r.actions.join("；")].map(markdownText).join(" | ")+" |"));
+  return{ok:true,errors:[],source:scope.source,rows,counts,excluded,scoreMode,message,csv:toCsv(csvRows),markdown:md.join("\n")}
+}
 function fmtNum(x){return present(x)?Number(x).toLocaleString("zh-CN",{maximumFractionDigits:2}):"—"}
 root.__ecCore={SCHEMA_VERSION:3,openSession:openSession,restoreState:restoreState,parseWeights:parseWeights,
   evaluateProduct:evaluateProduct,importCompetitors:importCompetitors,priceMeans:priceMeans,line:line,
@@ -2072,6 +2197,7 @@ Object.assign(root.__ecCore,{parseDecimalNumber:parseDecimalNumber,parseCountVal
 Object.assign(root.__ecCore,{buildDiagnosisMarkdown:buildDiagnosisMarkdown,competitorPriceBands:competitorPriceBands,profitSensitivityMatrix:profitSensitivityMatrix,sensitivityMatrixCsv:sensitivityMatrixCsv});
 Object.assign(root.__ecCore,{diagnoseDataHealth:diagnoseDataHealth,healthReportMarkdown:healthReportMarkdown});
 Object.assign(root.__ecCore,{compareSelectionCandidates,simulateCampaign});
+Object.assign(root.__ecCore,{forecastSnapshots,buildActionList});
 if(typeof document==="undefined")return;
 document.head.insertAdjacentHTML("beforeend","<style>.price-means{display:flex;flex-wrap:wrap;gap:4px 12px;font-size:15px}.price-means span{white-space:nowrap}.v3-radar{display:grid;grid-template-columns:1fr 1fr;gap:14px}.v3-radar svg{width:100%;height:240px}.v3-small{color:var(--muted);font-size:12px}.v3-score{font-size:28px;font-weight:800}.v3-item{display:grid;grid-template-columns:140px 45px 1fr;gap:8px;padding:8px 0;border-bottom:1px solid #eef2f7;font-size:12px}.v3-item:last-child{border:0}.v3-pending{color:var(--orange)}@media(max-width:780px){.v3-radar{grid-template-columns:1fr}}<\/style>");
 document.body.innerHTML="<div class=\"app\"><aside class=\"side\" id=\"side\"><div class=\"brand\"><span class=\"mark\">雷</span><div><b>跨境雷达 · CommerceOS</b><small>离线经营决策工作台</small></div></div><nav class=\"nav\" id=\"nav\"><button class=\"active\" data-view=\"overview\">⌂ 数据大屏</button><button data-view=\"products\">▣ 商品与利润</button><button data-view=\"markets\">◎ 市场配置</button><button data-view=\"competitors\">≋ 竞品数据</button><button data-view=\"scoring\">◈ 双评分</button><button data-view=\"trends\">⌁ 趋势与雷达</button><button data-view=\"reports\">⇩ 报告与备份</button></nav><div class=\"side-foot\"><span class=\"badge\">● 数据模式 · v3</span><br><span id=\"sideSource\">来源：演示数据</span><br><span id=\"sideUpdated\">更新时间：尚未保存</span></div></aside><main class=\"main\"><header class=\"top\"><div><button class=\"hamb\" id=\"hamb\" aria-label=\"打开导航\">☰</button><span class=\"crumb\"><b id=\"pageTitle\">数据大屏</b> / CommerceOS</span></div><div id=\"status\" class=\"source-status\" role=\"status\"></div></header><div class=\"wrap\"><div id=\"memoryWarn\" class=\"notice warn\" role=\"alert\" hidden style=\"margin-bottom:14px\"></div><section class=\"view active\" id=\"view-overview\"><div class=\"head\"><div><h1>数据大屏</h1><p>所有指标按当前来源和本地记录实时计算。</p></div><div class=\"actions\"><select id=\"sourceSelect\" class=\"select\" aria-label=\"数据来源\"><option value=\"demo\">演示数据</option><option value=\"imported\">已导入</option></select><button class=\"btn primary\" data-go=\"products\">编辑商品</button></div></div><div class=\"grid metrics\" id=\"metrics\"></div><div class=\"grid two\"><div class=\"card box\"><div class=\"title\"><h2>每日快照趋势</h2><select class=\"select\" id=\"overviewPeriod\"><option value=\"7\">近 7 天</option><option value=\"14\">近 14 天</option><option value=\"30\">近 30 天</option></select></div><div class=\"chart\" id=\"overviewChart\"></div><div id=\"overviewCompare\"></div></div><div class=\"card box\"><div class=\"title\"><h2>当前数据摘要</h2><span class=\"pill\">真实计算</span></div><div id=\"overviewSummary\"></div></div></div><div class=\"card box\" style=\"margin-top:15px\"><h2>来源说明</h2><div id=\"overviewConclusion\"></div></div></section><section class=\"view\" id=\"view-products\"><div class=\"head\"><div><h1>商品与利润</h1><p>商品编辑后实时重算利润与评分。</p></div><button class=\"btn primary\" id=\"addProduct\">＋ 新增商品</button></div><div class=\"card box\"><div class=\"toolbar\"><input class=\"search\" id=\"productSearch\" placeholder=\"搜索商品名称 / ID\"><select class=\"select\" id=\"productStatus\"><option value=\"all\">全部状态</option><option value=\"active\">已启用</option><option value=\"draft\">待补数据</option><option value=\"inactive\">已下架</option><option value=\"warn\">待优化</option></select><span id=\"productCount\" class=\"muted\"></span></div><div class=\"tablewrap\"><table class=\"table\"><thead><tr><th>商品</th><th>市场</th><th>P / 采购价</th><th>重量</th><th>净利</th><th>规则分</th><th>加权分</th><th>来源</th><th>操作</th></tr></thead><tbody id=\"productBody\"></tbody></table></div></div></section><section class=\"view\" id=\"view-markets\"><div class=\"head\"><div><h1>市场配置</h1><p>8 个市场预设可编辑并持久化。</p></div><button class=\"btn primary\" id=\"addMarket\">＋ 添加市场</button></div><div class=\"notice\">利润公式 K = 采购价×有效汇率 + 物流基础费 + 重量×每kg费用。反向汇率先取倒数。缺市场配置禁止计算。</div><div class=\"grid market-grid\" id=\"marketGrid\" style=\"margin-top:15px\"></div></section><section class=\"view\" id=\"view-competitors\"><div class=\"head\"><div><h1>竞品数据</h1><p>文件导入自动切换到已导入区。手工录入保存在当前来源。</p></div><div class=\"actions\"><label class=\"file-label\">导入 CSV / JSON<input type=\"file\" id=\"competitorFile\" accept=\".csv,.json\"></label><button class=\"btn primary\" id=\"addCompetitor\">＋ 手工录入</button></div></div><div class=\"card box\"><div class=\"toolbar\"><input class=\"search\" id=\"competitorSearch\" placeholder=\"搜索竞品\"><span id=\"competitorCount\" class=\"muted\"></span></div><div id=\"importMsg\"></div><div class=\"tablewrap\"><table class=\"table\"><thead><tr><th>市场 / 店铺</th><th>ID / 标题</th><th>价格</th><th>销量</th><th>评分 / 评分数</th><th>重量</th><th>来源 / 时间</th><th>操作</th></tr></thead><tbody id=\"competitorBody\"></tbody></table></div></div></section><section class=\"view\" id=\"view-scoring\"><div class=\"head\"><div><h1>双评分引擎</h1><p>规则评分 8 项满分 90。缺维度时加权评分停算。</p></div><div class=\"actions\"><select class=\"select\" id=\"scoreProduct\"></select><select class=\"select\" id=\"scoreSource\"><option value=\"demo\">演示数据</option><option value=\"imported\">已导入</option></select></div></div><div id=\"scoringEmpty\"></div><div class=\"grid scoregrid\" id=\"scoringContent\"><div class=\"card box\"><div class=\"title\"><h2>规则评分明细</h2><span class=\"pill\" id=\"ruleGrade\"></span></div><div id=\"ruleItems\"></div><div class=\"formula\">≥80 强烈推荐 · ≥70 可以测款 · ≥60 谨慎考虑 · ＜60 直接放弃</div></div><div class=\"card box\"><div class=\"title\"><h2>加权评分</h2><span class=\"pill\" id=\"weightedGrade\"></span></div><div class=\"weights\"><label>需求 %<input id=\"weightDemand\" type=\"number\" min=\"0\" max=\"100\" step=\"any\" required></label><label>竞争 %<input id=\"weightCompetition\" type=\"number\" min=\"0\" max=\"100\" step=\"any\" required></label><label>物流 %<input id=\"weightLogistics\" type=\"number\" min=\"0\" max=\"100\" step=\"any\" required></label></div><button class=\"btn small primary\" id=\"applyWeights\" style=\"margin-top:10px\">应用权重</button><div id=\"weightedMessage\"></div><div id=\"dimensionRows\"></div><div class=\"formula\">需求=clamp(热度,0,100)。竞争=clamp(100−竞品数÷20×100,0,100)。物流=clamp(100−物流成本占售价×100,0,100)。S≥85，A≥70，B≥55，C＜55。</div></div></div></section><section class=\"view\" id=\"view-trends\"><div class=\"head\"><div><h1>趋势与雷达</h1><p>首次使用只有当天快照，缺日断线。任一期缺数据或前期为 0 时，环比显示 —。</p></div><div class=\"actions\"><select class=\"select\" id=\"trendProduct\"></select><select class=\"select\" id=\"trendPeriod\"><option value=\"7\">近 7 天</option><option value=\"14\">近 14 天</option><option value=\"30\">近 30 天</option></select><button class=\"btn primary\" id=\"recordSnapshot\">记录今日快照</button></div></div><div class=\"grid two\"><div class=\"card box\"><div class=\"title\"><h2>每日快照销量</h2><span id=\"trendDelta\" class=\"pill\">环比 —</span></div><div class=\"chart\" id=\"trendChart\"></div><div id=\"trendCompare\"></div></div><div class=\"card box\"><h2>加权三维雷达</h2><div id=\"radarPanel\" class=\"v3-radar\"></div></div></div></section><section class=\"view\" id=\"view-reports\"><div class=\"head\"><div><h1>报告与备份</h1><p>导出当前来源和筛选范围。</p></div><div class=\"actions\"><button class=\"btn primary\" id=\"exportCsv\">下载 CSV</button><button class=\"btn outline\" id=\"exportHtml\">下载 HTML 报告</button></div></div><div class=\"card box\"><div class=\"toolbar\"><input class=\"search\" id=\"reportSearch\" placeholder=\"筛选报告商品\"><span id=\"reportCount\" class=\"muted\"></span></div><div id=\"reportPreview\"></div></div><div class=\"card box\" style=\"margin-top:15px\"><h2>全部状态 JSON</h2><div class=\"actions\"><button class=\"btn ghost\" id=\"exportState\">导出全部状态 JSON</button><label class=\"file-label\">导入全部状态 JSON<input type=\"file\" id=\"stateFile\" accept=\".json\"></label><button class=\"btn ghost\" id=\"exportPrevious\" hidden>下载恢复前备份</button></div><p class=\"muted\">仅接受完整 v3 备份，恢复前自动保留上一份状态。内存模式下请在关闭页面前下载备份。XLSX 导出、实时授权采集和平台 API 留待后续版本。</p></div></section></div></main></div><div class=\"modal-bg\" id=\"modalBg\" role=\"dialog\" aria-modal=\"true\" aria-labelledby=\"modalTitle\"><div class=\"modal\"><h2 id=\"modalTitle\"></h2><div id=\"modalBody\"></div><div class=\"modalfoot\"><button class=\"btn ghost\" id=\"modalCancel\">取消</button><button class=\"btn primary\" id=\"modalConfirm\">保存</button></div></div></div><div id=\"toast\" class=\"toast\" role=\"status\" aria-live=\"polite\"></div>";
@@ -2166,7 +2292,7 @@ function renderTrends(){var x=b(),sel=$("#trendProduct"),id=sel.value||state.set
 function reportProducts(){var q=($("#reportSearch").value||"").toLowerCase();return b().products.filter(function(p){return!q||(p.name+" "+p.id).toLowerCase().indexOf(q)>=0})}
 function renderReports(){var ps=reportProducts();$("#reportCount").textContent="当前来源 "+source()+" · 商品 "+ps.length+" 件 · 竞品 "+b().competitors.length+" 条";$("#reportPreview").innerHTML=ps.length?"<div class=\"tablewrap\"><table class=\"table\"><thead><tr><th>商品</th><th>净利</th><th>目标价20%</th><th>目标价30%</th><th>目标价40%</th><th>规则档位</th><th>加权等级</th><th>来源</th></tr></thead><tbody>"+ps.map(function(p){var s=calc(p);return"<tr><td>"+esc(p.name)+"<br>"+esc(p.id)+"</td><td>"+(s.profit.ok?money(s.profit.netProfit,s.profit.currency):esc(s.profit.message))+"</td><td>"+[20,30,40].map(function(k){return s.profit.ok?(finite(s.profit.targets[k])?money(s.profit.targets[k],s.profit.currency):s.profit.targetCodes&&s.profit.targetCodes[k]==="overflow"?"超出可计算范围":"—"):"—"}).join("</td><td>")+"</td><td>"+(s.rule.insufficient?esc(s.rule.grade)+"<br><span class='muted'>待补："+esc(s.rule.pendingItems.join("、"))+"</span>":s.rule.score+" · "+esc(s.rule.grade))+"</td><td>"+(s.weighted.ok?s.weighted.score+" · "+s.weighted.grade:"—")+"</td><td>"+esc(source())+"</td></tr>"}).join("")+"</tbody></table></div>":emptyStateHtml("报告记录")}
 function renderAll(){
-  syncStatus();renderOverview();renderProducts();renderMarkets();renderCompetitors();renderScoring();renderTrends();renderReports();
+  syncStatus();renderOverview();renderProducts();renderMarkets();renderCompetitors();renderScoring();renderTrends();renderReports();renderForecast();renderActionList();
   if(tools){renderSelection();renderPenetrate();renderMatrix();if(healthReport)renderDataHealth()}
   if(session.marketIssues&&session.marketIssues.length)toast("存档中有未载入的记录，请在数据大屏查看详情")
 }
@@ -3193,7 +3319,65 @@ function initV32(){
   document.querySelector("#view-reports").insertAdjacentHTML("beforeend",'<div class="card box" style="margin-top:15px"><h2>选品报告（v3.2 增强）</h2><p class="muted">针对「五维穿透卡」当前商品导出：HTML 自包含、可打印，包含口径说明、数据来源标注与免责声明（不承诺爆款、不构成投资建议）；CSV 继续防公式注入。当前演示 / 导入数据仅保存在本机。</p></div>');
   renderSettings();bindV32();renderV32()
 }
-initV32();bind();renderAll();
+// v3.7 筛选、报告与复制仅保留在当前页面，不写入业务状态或工具存档。
+var forecastBucket=null,actionBucket=null;
+function decisionTable(headers,rows){
+  return '<div class="tablewrap"><table class="table"><thead><tr>'+headers.map(h=>'<th scope="col">'+esc(h)+'</th>').join("")+'</tr></thead><tbody>'+
+    rows.map(row=>'<tr>'+row.map(cell=>'<td>'+esc(cell)+'</td>').join("")+'</tr>').join("")+'</tbody></table></div>'
+}
+function currentForecast(){return forecastSnapshots(state,{days:Number($("#forecastDays").value),productId:$("#forecastProduct").value})}
+function renderForecast(){
+  var picker=$("#forecastProduct"),selected=forecastBucket===b()?picker.value:"";forecastBucket=b();
+  picker.innerHTML='<option value="">全部商品（分别预测）</option>'+b().products.map(p=>'<option value="'+esc(p.id)+'">'+esc(p.name+" · "+p.id)+'</option>').join("");
+  picker.value=b().products.some(p=>p.id===selected)?selected:"";
+  var r=currentForecast();$("#forecastSource").textContent=source();
+  $("#forecastNotice").textContent=r.ok?r.message:r.errors.join("；");
+  $("#forecastTable").innerHTML=r.rows.length?decisionTable(["商品 / ID","指标 / 单位","样本 / 日期范围","每日斜率 / 截距","R²","预测日期 / 值","说明"],r.rows.map(x=>[
+    x.name+" · "+x.productId,x.label+" · "+(x.currency||"—"),x.sampleCount+" · "+(x.startDate??"—")+" 至 "+(x.endDate??"—"),
+    fmtNum(x.slope)+" / "+fmtNum(x.intercept),x.rSquared===null?"未定义":fmtNum(x.rSquared),(x.predictionDate??"无法预测")+" / "+fmtNum(x.predictionValue),[x.message].concat(x.warnings).join("；")
+  ])):emptyStateHtml("可预测商品");
+  $("#forecastMarkdown").value=r.markdown;$("#forecastCsv").disabled=!r.rows.length;$("#forecastCopy").disabled=!r.rows.length
+}
+function currentActionList(){return buildActionList(state,{marketId:$("#actionMarket").value,level:$("#actionLevel").value,scoreMode:$("#actionMode").value})}
+function renderActionList(){
+  var picker=$("#actionMarket"),selected=actionBucket===b()?picker.value:"";actionBucket=b();
+  picker.innerHTML='<option value="">全部市场</option>'+state.markets.map(m=>'<option value="'+esc(m.id)+'">'+esc(m.name||m.id)+'</option>').join("");
+  picker.value=state.markets.some(m=>m.id===selected)?selected:"";
+  var r=currentActionList(),counts=r.counts||{P0:0,P1:0,P2:0};
+  $("#actionSource").textContent=source();$("#actionNotice").textContent=r.ok?r.message:r.errors.join("；");
+  $("#actionCounts").innerHTML=["P0","P1","P2"].map((k,i)=>'<div class="card metric"><div class="label">'+esc(k+" · "+["高优先","关注","观察"][i])+'</div><div class="value">'+esc(counts[k])+'</div></div>').join("");
+  $("#actionTable").innerHTML=r.rows.length?decisionTable(["级别","商品 / ID","市场 / 币种","分值 / 档位","净利率 / 净利","保本价 / 20%目标价","竞品定位","触发原因","建议动作"],r.rows.map(x=>[
+    x.level,x.name+" · "+x.productId,x.market+" · "+(x.currency||"—"),x.score===null?"未评分（数据不足）":fmtNum(x.score)+" · "+x.grade,
+    (x.netMargin===null?"—":fmtNum(x.netMargin*100)+"%")+" / "+fmtNum(x.netProfit),fmtNum(x.breakEvenPrice)+" / "+fmtNum(x.targetPrice),x.position??"数据不足",
+    x.reasons.map(reason=>reason.code+" · "+reason.message).join("；"),x.actions.join("；")
+  ])):emptyStateHtml("行动清单");
+  $("#actionMarkdown").value=r.markdown;$("#actionCsv").disabled=!r.rows.length;$("#actionCopy").disabled=!r.rows.length
+}
+function initV37(){
+  $("#view-trends").insertAdjacentHTML("beforeend",`<section class="card box" id="forecastPanel" style="margin-top:16px" aria-labelledby="forecastTitle">
+    <div class="title"><h2 id="forecastTitle">趋势预测</h2><span class="pill" id="forecastSource"></span></div>
+    <p class="muted">按商品独立拟合。窗口止于最新有效快照日，预测各指标最后观测的下一自然日。缺日不补零，至少3个有效日期；水平线R²未定义。线性外推仅反映已有记录。</p>
+    <div class="tools"><label>商品 <select class="select" id="forecastProduct"></select></label><label>周期 <select class="select" id="forecastDays"><option value="7">7天</option><option value="14">14天</option><option value="30" selected>30天</option><option value="90">90天</option></select></label>
+    <button class="btn outline" id="forecastCsv">导出预测 CSV</button><button class="btn ghost" id="forecastCopy">复制预测 Markdown</button></div>
+    <p class="notice" id="forecastNotice" role="status"></p><div id="forecastTable"></div>
+    <details id="forecastPreview"><summary>预测 Markdown 预览</summary><textarea id="forecastMarkdown" readonly aria-label="趋势预测 Markdown" style="width:100%;min-height:150px"></textarea></details></section>`);
+  $("#nav").insertAdjacentHTML("beforeend",'<button data-view="actions">☷ 行动清单</button>');
+  $(".wrap").insertAdjacentHTML("beforeend",`<section class="view" id="view-actions"><div class="head"><div><h1>选品行动清单</h1><p>固定规则与当前已应用权重，每件商品按最高优先级汇总。</p></div><span class="pill" id="actionSource"></span></div>
+    <div class="tools"><label>市场 <select class="select" id="actionMarket"></select></label><label>级别 <select class="select" id="actionLevel"><option value="">全部级别</option><option value="P0">P0 高优先</option><option value="P1">P1 关注</option><option value="P2">P2 观察</option></select></label>
+    <label>排序分值 <select class="select" id="actionMode"><option value="weighted">加权分</option><option value="rule">规则分</option></select></label><button class="btn outline" id="actionCsv">导出清单 CSV</button><button class="btn ghost" id="actionCopy">复制清单 Markdown</button></div>
+    <div class="grid metrics" id="actionCounts"></div><p class="notice" id="actionNotice" role="status"></p><div class="card box" id="actionTable"></div>
+    <p class="muted">P0为高风险或广告前亏损；P1为数据不足、净利率低于20%、加权分低于55、完整规则分低于60、中风险或售价高于竞品P75；其余P2观察。品类合规提示须核实。依次按级别、分值、ID升序，同级缺分值排末尾。</p>
+    <details id="actionPreview"><summary>清单 Markdown 预览</summary><textarea id="actionMarkdown" readonly aria-label="行动清单 Markdown" style="width:100%;min-height:180px"></textarea></details></section>`);
+  $("#view-overview").insertAdjacentHTML("beforeend",'<div class="card box" style="margin-top:16px"><h2>趋势与行动</h2><p class="muted">查看每日快照外推与当前商品的固定规则待办。</p><div class="actions"><button class="btn outline" data-go="trends">查看趋势预测</button><button class="btn primary" data-go="actions">查看行动清单</button></div></div>');
+  $("#forecastDays").value="30";$("#forecastProduct").value="";$("#actionMarket").value="";$("#actionLevel").value="";$("#actionMode").value="weighted";
+  $("#forecastDays").onchange=renderForecast;$("#forecastProduct").onchange=renderForecast;
+  $("#actionMarket").onchange=renderActionList;$("#actionLevel").onchange=renderActionList;$("#actionMode").onchange=renderActionList;
+  $("#forecastCsv").onclick=function(){var r=currentForecast();if(r.ok&&r.rows.length)download("crossborder-forecast.csv",r.csv,"text/csv;charset=utf-8")};
+  $("#actionCsv").onclick=function(){var r=currentActionList();if(r.ok&&r.rows.length)download("crossborder-actions.csv",r.csv,"text/csv;charset=utf-8")};
+  $("#forecastCopy").onclick=function(){return copyMarkdown(function(){return currentForecast().markdown},"#forecastPreview","#forecastMarkdown","趋势预测已复制")};
+  $("#actionCopy").onclick=function(){return copyMarkdown(function(){return currentActionList().markdown},"#actionPreview","#actionMarkdown","行动清单已复制")}
+}
+initV32();initV37();bind();renderAll();
 })(typeof window!=="undefined"?window:globalThis);
 </script>
 </body></html>

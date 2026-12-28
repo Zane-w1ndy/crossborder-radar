@@ -1,12 +1,61 @@
-# 跨境雷达 · CommerceOS v3
+# 跨境雷达 · CommerceOS v3.7
 
 离线单文件跨境电商决策工作台。`dist/index.html` 内联 CSS/JS，可直接双击打开，无外部依赖。数据保存在 localStorage，页面显示当前数据来源和更新时间。浏览器禁止访问存储时会提示内存模式，关闭页面前请导出 JSON。
+
+## v3.7 趋势预测与选品行动清单
+
+数据大屏的「趋势与行动」卡可进入两个新面板。「趋势与雷达」下方新增「趋势预测」，支持商品和周期筛选、CSV 下载、Markdown 预览与复制。侧栏新增「行动清单」，包含 P0 / P1 / P2 计数、市场与级别筛选、排序分值选择、CSV 下载与 Markdown 复制。计数和导出跟随筛选。复制受限时展开并选中全文。切换演示 / 已导入来源后重新计算，两类报告和筛选均不写入业务存档。
+
+### 快照趋势预测
+
+生产入口为 `window.__ecCore.forecastSnapshots(state, options)`。成功返回 `ok`、`errors`、`source`、`days`、`minSamples`、`endDate`、`rows`、`warnings`、`message`、`csv` 和 `markdown`。无商品时返回空 `rows` 与说明。非法选项或重复商品 ID 返回 `ok=false`、错误说明、空 `rows` 和空导出。
+
+| 选项 | 口径 |
+| --- | --- |
+| `days` | 窗口自然日数，默认 30，接受 1 至 3660 的整数。 |
+| `minSamples` | 每指标最少有效日期数，默认 3，接受 3 至 3660 的整数。 |
+| `productId` | 默认空字符串，逐商品分别预测全部当前来源商品。指定 ID 时只计算该商品。 |
+| `endDate` | 可选的有效 `YYYY-MM-DD` 日期。省略时取所选商品最新有效快照日。窗口含终点及之前 `days-1` 个自然日。 |
+| `metricLabels` | 可选显示名称映射，仅允许 `price`、`sales`、`rating` 的非空文本，不改变指标含义。 |
+
+- 只预测既有快照字段 `price`、`sales`、`rating`。其中 `sales` 是当日记录的近 30 天销量，同日聚合为均值。先用既有严格数字 / 计数 / 日期解析排除非法值，再复用 `aggregateSnapshots` 的两位小数日均值。缺指标和缺日不补零，不借用商品当前值填补历史。
+- 逐商品、逐指标拟合。价格保持原值，不跨商品或币种混算，不换汇。价格单位沿用当前商品市场配置。旧快照未记录历史币种，市场币种发生变化时需另行核对历史记录。
+- `rows` 每项包含商品 / 市场 / 指标、`sampleCount`、有效日期范围、有效日均值 `points`、每日 `slope`、`intercept`、`rSquared`、`predictionDate`、`predictionValue`、`status`、说明和警示。x 为距该指标首个有效日的自然日数，截距对应 x=0。按最小二乘计算，预测该指标最后有效观测日的下一自然日，缺日保留真实日期间距。
+- 少于 `minSamples` 个有效日期时 `status=insufficient`，系数及预测均为 `null`。同日重复记录只算一个点，因此无法凑足样本。x 方差为零时也不预测。水平序列仍可预测常量，但 R² 分母为零，返回 `null`。数值或日期超界返回 `status=unavailable` 与空预测。
+- 负预测保留数学值，并在结果、CSV、Markdown 和页面明确警示。回归系数和预测返回未额外舍入的数值，页面复用 `fmtNum` 展示。线性外推只反映已有快照趋势。
+
+### 选品行动清单
+
+生产入口为 `window.__ecCore.buildActionList(state, options)`。可选 `marketId` 和 `level`（空字符串表示全部，级别限 P0 / P1 / P2），`scoreMode` 默认为 `weighted`，也可设为 `rule`。`weights` 省略时读取当前已应用权重，沿用三项 0–100 且总和恰好 100 的校验。非法权重或选项严格返回空结果与空导出。
+
+成功返回 `rows`、筛选后 `counts`、全缺经营字段的未分档数量 `excluded`、`scoreMode`、说明及两种导出。每行包含商品 ID / 名称、市场、币种、最高级别、完整分值及档位、两种评分、净利 / 净利率、保本价、20% 目标价、竞品定位、`reasonCodes`、带中文说明的 `reasons` 及 `actions`。
+
+每件商品汇总全部触发原因，取其中最高优先级。下表顺序同时作为每行原因的固定顺序。
+
+| 级别 | 原因编码 | 固定触发规则与建议 |
+| --- | --- | --- |
+| P0 高优先 | `HIGH_RISK` | 现有 `riskLevel=high`，优先核实风险与准入材料。 |
+| P0 高优先 | `NEGATIVE_PROFIT` | 既有利润计算判断广告前亏损，核实成本并参考保本 / 目标价。 |
+| P1 关注 | `DATA_INSUFFICIENT` | 利润、加权分或完整规则分任一不可得，列出待补项并重算。 |
+| P1 关注 | `LOW_MARGIN` | 可计算且未亏损，广告前净利率低于 20%，参考 20% 目标价。 |
+| P1 关注 | `LOW_WEIGHTED_SCORE` | 完整加权分低于既有 B 级下限 55，复核三维。 |
+| P1 关注 | `LOW_RULE_SCORE` | 完整规则分低于既有谨慎考虑下限 60，控制测款规模。 |
+| P1 关注 | `MEDIUM_RISK` | 现有 `riskLevel=medium`，补充证据并复核。 |
+| P1 关注 | `ABOVE_PRICE_BAND` | 既有 `competitorPriceBands` 判断售价高于同市场同明确币种 P75，核实定位。 |
+| P2 观察 | `COMPLIANCE_REVIEW` | 既有关键词识别为非通用品类，复用通用认证提示安排复核，不认定违规。 |
+| P2 观察 | `ROUTINE_REVIEW` | 没有其他触发原因，持续记录与复核。 |
+
+**决策与理由** 规则阈值复用既有评分档位及 20% 利润目标，避免引入新的评分公式。按级别、所选完整分值、ID 全部升序排列，同级缺分值排末尾，ID 按字符串码位比较，保持结果可复现。部分规则分不作为完整分值，缺任一维度即使该维权重为零也无加权总分。缺竞品价时定位标为数据不足，不把缺价当低价。全缺经营字段且无有效风险等级的商品不分档，空商品 / 全缺数据返回空列表与说明。
+
+两类 CSV 均复用生产 `toCsv` / `csvSafeCell`，用户文本的四种公式前缀均受保护。Markdown 复用 `markdownText` 压平换行并转义特殊字符，页面动态表格与选项复用 `esc`。所有计算均在本机完成，保留 schemaVersion 3 与「演示数据」标识。
+
+验证命令为 `node tests/run.js`。本版新增 F01–F16、L01–L13、W01–W05 共 34 项固定回归，原有 217 项断言逐字保留，实跑合计 `TOTAL PASS 251`、退出码 0。新测试名称与验证记录见 HANDOFF.md。
 
 ## v3.6 选品对比与模拟
 
 从侧栏或「五维穿透卡」打开「选品对比与模拟」。评分卡初始勾选当前来源的前 3 件商品（不足 3 件时全部勾选），可以改选 2 至 5 件。在「双评分」应用权重后，评分卡会重新排名。点击「模拟此商品」可将该商品带入下方的情景模拟。临时选择和情景参数不写入备份，切换模拟商品会重置参数，避免将券额和广告费沿用到其他币种。
 
-- `window.__ecCore.compareSelectionCandidates(state, productIds, weights)` 默认读取 `state.settings.weights`。结果的 `rows` 包含商品编号、名称、市场、原始指标 `raw`、维度分 `dims`、缺失项 `missing`、总分 `score`、等级 `grade` 和排名 `rank`。三维依次为需求热度、竞品数、物流成本占售价的比例。总分按一位小数降序，同分并列跳号（1、1、3），并列商品按 ID 升序显示。缺任一维度时保留其他维度分，总分、等级、排名均为 `null`。重复或无效 ID 会提示并跳过，取前 5 件有效商品，不足 2 件不生成报告。可导出防公式注入的 `csv` 或复制转义后的 `markdown`。
+- `window.__ecCore.compareSelectionCandidates(state, productIds, weights)` 默认读取 `state.settings.weights`。结果的 `rows` 包含商品编号、名称、市场、原始指标 `raw`、维度分 `dims`、缺失项 `missing`、总分 `score`、等级 `grade` 和排名 `rank`。三维依次为需求热度、竞品数、物流成本占售价的比例。总分按一位小数降序，同分并列跳号（1、1、3），并列商品按 ID 升序显示。缺任一维度时保留其他维度分，总分、等级、排名均为 `null`。重复 ID、超过 5 件有效商品或不足 2 件均严格拒绝，返回空结果与空导出；不存在的 ID 提示并跳过。可导出防公式注入的 `csv` 或复制转义后的 `markdown`。
 - `window.__ecCore.simulateCampaign(state, productId, params)` 接受降价百分比 `discountPct`（大于 0、小于 100）、每件券额 `coupon`、整场广告费 `adSpend`、广告后目标利润率百分数 `targetMarginPct`（0 至小于 100）。后三项省略时取 0，显式空值或非法参数会返回 `ok: false` 与 `errors`，不输出估算值。金额使用商品市场币种。先降价再减券，折后价四舍五入到分。
 - 模拟的 `netProfit`、`netMargin` 和 `targetPrice` 为广告前口径。利润率以比例返回，`breakEvenAcos` 以百分数返回。固定广告费由整场销量分摊，按未舍入的利润计算满足目标的最小正整数销量 `minUnits`，并给出该销量下的广告后单件利润 `afterAdProfit` 和利润率 `afterAdMargin`。目标填 0 可查看保本销量。无法达标时查看 `gap` 和 `warnings`。结果支持复制，浏览器拒绝自动复制时会选中全文。
 

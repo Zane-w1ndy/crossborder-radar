@@ -2605,4 +2605,223 @@ t("V06 缺维度与并列时页面表格与 CSV、Markdown 导出一致",()=>{
   assert.match(el("#selectionMarkdown").value,/需求热度 90\.01（90\.01 分）/);
   assert.strictEqual(el("#selectionNotice").innerHTML,"")
 });
+// v3.7 固定回归，全部通过生产纯函数或页面事件验证，原有断言保持不变。
+function forecastFixture(values=[10,20,30]){
+  const s=choiceState();s.sources.demo.products=[{...pricingItem,id:"A",name:"普通商品"}];
+  s.sources.demo.snapshots=values.map((price,i)=>({productId:"A",date:"2026-12-"+(20+i),price,sales:100+20*i,rating:4.7}));
+  return s
+}
+function forecastMetric(s,metric="price",options){return c.forecastSnapshots(s,options).rows.find(x=>x.metric===metric)}
+function actionFixture(){
+  const s=choiceState(),base={...pricingItem,name:"普通商品"};
+  s.sources.demo.products=[{...base,id:"Z"},{...base,id:"C",purchasePrice:60},{...base,id:"B",purchasePrice:90},{...base,id:"A",riskLevel:"high"}];
+  return s
+}
+t("F01 上升直线返回日期、斜率、截距与下一日预测",()=>{
+  const r=c.forecastSnapshots(forecastFixture()),p=r.rows[0],sales=r.rows[1];
+  assert.strictEqual(r.ok,true);assert.strictEqual(r.endDate,"2026-12-22");
+  assert.deepStrictEqual([p.sampleCount,p.startDate,p.endDate,p.slope,p.intercept,p.rSquared,p.predictionDate,p.predictionValue],[3,"2026-12-20","2026-12-22",10,10,1,"2026-12-23",40]);
+  assert.deepStrictEqual([sales.label,sales.slope,sales.intercept,sales.predictionValue],["近30天销量",20,100,160])
+});
+t("F02 下降直线保留负斜率且允许零预测",()=>{
+  const p=forecastMetric(forecastFixture([30,20,10]));
+  assert.deepStrictEqual([p.status,p.slope,p.intercept,p.rSquared,p.predictionValue,p.warnings.length],["ok",-10,30,1,0,0])
+});
+t("F03 水平小数序列的R²分母为零返回null",()=>{
+  const s=forecastFixture([4.9,4.9,4.9]),p=forecastMetric(s);
+  assert.deepStrictEqual([p.sampleCount,p.slope,p.intercept,p.rSquared,p.predictionValue],[3,0,4.9,null,4.9]);
+  assert.doesNotMatch(c.forecastSnapshots(s).csv,/NaN|Infinity/);assert.match(c.forecastSnapshots(s).markdown,/未定义/)
+});
+t("F04 零、一、二个样本均不输出预测且不改状态",()=>{
+  for(const values of [[],[10],[10,20]]){
+    const s=forecastFixture(values),before=structuredClone(s),p=forecastMetric(s);
+    assert.strictEqual(p.sampleCount,values.length);assert.strictEqual(p.status,"insufficient");
+    assert.deepStrictEqual([p.slope,p.intercept,p.rSquared,p.predictionDate,p.predictionValue],[null,null,null,null,null]);
+    assert.match(p.message,/样本不足/);assert.deepStrictEqual(structuredClone(s),before)
+  }
+});
+t("F05 同日期重复记录聚合为一个点且无法预测",()=>{
+  const s=forecastFixture();s.sources.demo.snapshots.forEach(x=>x.date="2026-12-20");const p=forecastMetric(s);
+  assert.deepStrictEqual([p.sampleCount,p.points[0].value,p.status,p.predictionValue],[1,20,"insufficient",null])
+});
+t("F06 同日均值复用既有快照口径再回归",()=>{
+  const s=forecastFixture([10,30,40]);s.sources.demo.snapshots.push({productId:"A",date:"2026-12-20",price:30});
+  const p=forecastMetric(s);assert.deepStrictEqual(Array.from(p.points,x=>x.value),[20,30,40]);
+  assert.deepStrictEqual([p.sampleCount,p.slope,p.intercept,p.predictionValue],[3,10,20,50])
+});
+t("F07 缺失与非法指标不补零且各指标独立计样本",()=>{
+  const s=forecastFixture([10,"",30,null,50]);s.sources.demo.snapshots.forEach(x=>{x.sales=null;x.rating=null});
+  s.sources.demo.snapshots[1].sales=40;
+  for(const price of [NaN,Infinity,"bad","0x10",-1])s.sources.demo.snapshots.push({productId:"A",date:"2026-12-21",price,sales:1.5,rating:6});
+  const r=c.forecastSnapshots(s),p=r.rows[0];
+  assert.deepStrictEqual(Array.from(p.points,x=>x.value),[10,30,50]);assert.deepStrictEqual([p.sampleCount,p.slope,p.predictionValue],[3,10,60]);
+  assert.deepStrictEqual(Array.from(r.rows,x=>x.sampleCount),[3,1,0]);assert.strictEqual(r.rows[1].predictionValue,null)
+});
+t("F08 缺日按真实自然日间距计算每日斜率",()=>{
+  const s=forecastFixture();s.sources.demo.snapshots[1].date="2026-12-22";s.sources.demo.snapshots[2].date="2026-12-24";
+  const p=forecastMetric(s);assert.deepStrictEqual([p.slope,p.intercept,p.predictionDate,p.predictionValue],[5,10,"2026-12-25",35])
+});
+t("F09 非法预测选项严格拒绝且无导出无状态写入",()=>{
+  const s=forecastFixture(),before=structuredClone(s);
+  for(const o of [null,[],{days:0},{days:-1},{days:1.5},{days:"3"},{days:NaN},{days:Infinity},{days:3661},{minSamples:0},{minSamples:2},{minSamples:-1},{minSamples:3.5},{endDate:"2026-02-30"},{endDate:1},{metricLabels:{bad:"x"}},{metricLabels:{price:""}},{unknown:1}]){
+    const r=c.forecastSnapshots(s,o);assert.strictEqual(r.ok,false);assert(r.errors.length>0);
+    assert.deepStrictEqual([r.rows.length,r.csv,r.markdown],[0,"",""]);assert.deepStrictEqual(structuredClone(s),before)
+  }
+});
+t("F10 明确窗口排除窗外、非法日期与未来记录",()=>{
+  const s=forecastFixture();s.sources.demo.snapshots.push({productId:"A",date:"2026-12-19",price:900},{productId:"A",date:"2026-12-23",price:999},{productId:"A",date:"2026-02-30",price:999});
+  const p=forecastMetric(s,"price",{days:3,endDate:"2026-12-22"});
+  assert.deepStrictEqual([p.sampleCount,p.slope,p.predictionValue],[3,10,40]);
+  const limited=forecastMetric(s,"price",{days:2,endDate:"2026-12-22"});assert.deepStrictEqual([limited.sampleCount,limited.predictionValue],[2,null])
+});
+t("F11 非负指标的负预测保留数学值并明确警示",()=>{
+  const r=c.forecastSnapshots(forecastFixture([5,3,1])),p=r.rows[0];
+  assert.deepStrictEqual([p.slope,p.predictionValue,p.status],[-2,-1,"ok"]);assert.strictEqual(p.warnings.length,1);
+  assert.match(p.warnings[0],/负预测值.*保留/);assert.match(r.csv,/负预测值/);assert.match(r.markdown,/负预测值/);assert.strictEqual(r.warnings.length,1)
+});
+t("F12 商品与来源隔离且不混合不同币种",()=>{
+  const s=forecastFixture();s.markets.push({...m,id:"u",name:"第二市场",currency:"USD"});
+  s.sources.demo.products.push({...pricingItem,id:"B",marketId:"u"});
+  s.sources.demo.snapshots.push(...[100,200,300].map((price,i)=>({productId:"B",date:"2026-12-"+(20+i),price})),{productId:"ghost",date:"2026-12-29",price:9999});
+  const r=c.forecastSnapshots(s);assert.deepStrictEqual(Array.from(r.rows.filter(x=>x.metric==="price"),x=>[x.productId,x.currency,x.predictionValue]),[["A","CNY",40],["B","USD",400]]);
+  assert.strictEqual(c.forecastSnapshots(s,{productId:"B"}).rows.length,3);assert.strictEqual(c.forecastSnapshots(s,{productId:"ghost"}).ok,false);
+  s.activeSource="imported";const empty=c.forecastSnapshots(s);assert.strictEqual(empty.rows.length,0);assert.match(empty.message,/暂无商品/)
+});
+t("F13 预测CSV保护四种公式前缀的商品名和指标名",()=>{
+  for(const name of ["=x","+x","-x","@x"]){
+    const s=forecastFixture();s.sources.demo.products[0].name=name;
+    const csv=c.forecastSnapshots(s,{metricLabels:{price:name}}).csv,parsed=c.parseCsv(csv);
+    assert.deepStrictEqual([parsed.rows[1][2],parsed.rows[1][4]],["'"+name,"'"+name]);assert.strictEqual(parsed.errors.length,0)
+  }
+});
+t("F14 预测Markdown转义用户名称、市场、指标及换行",()=>{
+  const s=forecastFixture(),text="x|[<"+String.fromCharCode(10)+"y";s.sources.demo.products[0].name=text;s.markets[0].name=text;
+  const md=c.forecastSnapshots(s,{metricLabels:{price:text}}).markdown,escaped="x"+String.fromCharCode(92)+"|"+String.fromCharCode(92)+"[&lt; y";
+  assert(md.includes(escaped));assert.strictEqual(md.includes(text),false);assert.strictEqual(md.includes("<"),false);
+  assert.strictEqual(md.split(escaped).length-1,7)
+});
+t("F15 非完美拟合的R²与预测匹配固定数学结果",()=>{
+  const p=forecastMetric(forecastFixture([10,20,20]));
+  assert.strictEqual(p.slope,5);assert(Math.abs(p.intercept-35/3)<1e-12);assert(Math.abs(p.rSquared-.75)<1e-12);assert(Math.abs(p.predictionValue-80/3)<1e-12)
+});
+t("F16 预测只读且提高样本门槛不会伪造值",()=>{
+  const s=forecastFixture();s.sources.demo.snapshots.reverse();const before=structuredClone(s),r=c.forecastSnapshots(s,{minSamples:4});
+  assert.strictEqual(r.rows[0].predictionValue,null);assert.strictEqual(r.rows[0].sampleCount,3);assert.deepStrictEqual(structuredClone(s),before)
+});
+t("L01 行动清单分档并汇总高风险、亏损与低利润原因",()=>{
+  const r=c.buildActionList(actionFixture());assert.strictEqual(r.ok,true);
+  assert.deepStrictEqual(Array.from(r.rows,x=>[x.productId,x.level,x.score]),[["A","P0",90],["B","P0",90],["C","P1",90],["Z","P2",90]]);
+  assert.deepStrictEqual([r.counts.P0,r.counts.P1,r.counts.P2],[2,1,1]);
+  assert.deepStrictEqual(Array.from(r.rows[0].reasonCodes),["HIGH_RISK"]);assert.deepStrictEqual(Array.from(r.rows[1].reasonCodes),["NEGATIVE_PROFIT"]);
+  assert.deepStrictEqual(Array.from(r.rows[2].reasonCodes),["LOW_MARGIN"]);assert.deepStrictEqual(Array.from(r.rows[3].reasonCodes),["ROUTINE_REVIEW"])
+});
+t("L02 级别、分值、ID升序且缺分值在同级末尾",()=>{
+  const s=choiceState(),base={...pricingItem,name:"普通商品",riskLevel:"medium"};
+  s.sources.demo.products=[{...base,id:"B"},{...base,id:"A"},{...base,id:"Z",demandScore:80},{...base,id:"0",weightKg:null}];
+  const before=structuredClone(s),r=c.buildActionList(s);
+  assert.deepStrictEqual(Array.from(r.rows,x=>[x.productId,x.level,x.score]),[["Z","P1",86],["A","P1",90],["B","P1",90],["0","P1",null]]);assert.deepStrictEqual(structuredClone(s),before)
+});
+t("L03 零权重维度缺失仍无完整分值与评级",()=>{
+  const s=choiceState();s.settings.weights={demand:100,competition:0,logistics:0};s.sources.demo.products=[{...pricingItem,weightKg:null}];
+  const r=c.buildActionList(s),x=r.rows[0];assert.deepStrictEqual([x.level,x.score,x.grade,x.weightedScore,x.ruleScore],["P1",null,null,null,null]);
+  assert.deepStrictEqual(Array.from(x.reasonCodes),["DATA_INSUFFICIENT","COMPLIANCE_REVIEW"]);assert.match(r.csv,/未评分（数据不足）/);assert.match(r.markdown,/未评分/);
+  assert.strictEqual(c.buildActionList(s,{scoreMode:"rule"}).rows[0].score,null)
+});
+t("L04 空商品和全缺数据返回空列表及说明",()=>{
+  const s=choiceState();s.sources.demo.products=[];let r=c.buildActionList(s);assert.strictEqual(r.ok,true);assert.strictEqual(r.rows.length,0);assert.match(r.message,/暂无/);
+  s.sources.demo.products=[{id:"N",name:"待补",marketId:"t"}];r=c.buildActionList(s);
+  assert.deepStrictEqual([r.ok,r.rows.length,r.excluded,r.counts.P0,r.counts.P1,r.counts.P2],[true,0,1,0,0,0]);assert.match(r.message,/数据不足/);assert.match(r.markdown,/未分档 1/)
+});
+t("L05 市场和级别可组合筛选且计数随筛选更新",()=>{
+  const s=actionFixture();s.markets.push({...m,id:"u",name:"第二市场"});s.sources.demo.products[1].marketId="u";
+  const r=c.buildActionList(s,{marketId:"t",level:"P0"});
+  assert.deepStrictEqual(Array.from(r.rows,x=>x.productId),["A","B"]);assert.deepStrictEqual([r.counts.P0,r.counts.P1,r.counts.P2],[2,0,0]);
+  assert.deepStrictEqual(Array.from(c.buildActionList(s,{marketId:"u"}).rows,x=>x.productId),["C"]);assert.strictEqual(c.buildActionList(s,{level:"P1",marketId:"t"}).rows.length,0)
+});
+t("L06 行动清单复用利润、保本和目标价口径",()=>{
+  const s=forecastFixture(),x=c.buildActionList(s).rows[0];
+  assert.deepStrictEqual([x.netProfit,x.netMargin,x.breakEvenPrice,x.targetPrice,x.weightedScore],[30,.3,66.67,85.72,90]);
+  assert.strictEqual(c.buildActionList(s,{scoreMode:"rule"}).rows[0].score,85);
+  s.markets[0].exchangeRate=1;s.sources.demo.products[0].purchasePrice=70;assert.strictEqual(c.buildActionList(s).rows[0].reasonCodes.includes("LOW_MARGIN"),false)
+});
+t("L07 竞品定位只用同市场同明确币种最新价",()=>{
+  const s=forecastFixture();s.sources.demo.competitors=bandRows([10,20,30,40]).concat(bandRows([900],"us","USD"));
+  const x=c.buildActionList(s).rows[0];assert.deepStrictEqual([x.level,x.position],["P1","高于 P75"]);assert.deepStrictEqual(Array.from(x.reasonCodes),["ABOVE_PRICE_BAND"])
+});
+t("L08 品类提示仅作观察复核并保留中文建议",()=>{
+  const s=forecastFixture();s.sources.demo.products[0].name="收纳箱";const x=c.buildActionList(s).rows[0];
+  assert.deepStrictEqual([x.level,x.reasonCodes.length],["P2",1]);assert.strictEqual(x.reasonCodes[0],"COMPLIANCE_REVIEW");assert.match(x.reasons[0].message,/通用品类提示，待核实/);assert.match(x.actions[0],/仅为复核提醒/)
+});
+t("L09 非法清单参数与权重严格拒绝且不改状态",()=>{
+  const s=actionFixture(),before=structuredClone(s);
+  for(const options of [null,[],{weights:{demand:0,competition:0,logistics:0}},{weights:{demand:-1,competition:51,logistics:50}},{weights:{demand:NaN,competition:50,logistics:50}},{marketId:1},{level:"P3"},{scoreMode:"other"},{extra:1}]){
+    const r=c.buildActionList(s,options);assert.strictEqual(r.ok,false);assert(r.errors.length>0);assert.deepStrictEqual([r.rows.length,r.csv,r.markdown],[0,"",""]);assert.deepStrictEqual(structuredClone(s),before)
+  }
+});
+t("L10 行动CSV四种公式前缀防护与Markdown转义",()=>{
+  for(const name of ["=x","+x","-x","@x"]){
+    const s=forecastFixture();s.sources.demo.products[0].name=name;const parsed=c.parseCsv(c.buildActionList(s).csv);assert.strictEqual(parsed.rows[1][3],"'"+name)
+  }
+  const s=forecastFixture(),text="x|[<"+String.fromCharCode(10)+"y";s.sources.demo.products[0].name=text;s.markets[0].name=text;
+  const md=c.buildActionList(s).markdown,escaped="x"+String.fromCharCode(92)+"|"+String.fromCharCode(92)+"[&lt; y";
+  assert.strictEqual(md.split(escaped).length-1,2);assert.strictEqual(md.includes(text),false);assert.strictEqual(md.includes("<"),false)
+});
+t("L11 缺少市场、部分规则分与真实零值分别处理",()=>{
+  const s=forecastFixture();s.markets=[];let x=c.buildActionList(s).rows[0];assert.strictEqual(x.ruleScore,null);assert.strictEqual(x.netProfit,null);assert(x.reasonCodes.includes("DATA_INSUFFICIENT"));
+  s.sources.demo.products=[{id:"N",name:"普通商品",weightKg:0}];x=c.buildActionList(s).rows[0];assert.strictEqual(x.score,null);assert.strictEqual(x.level,"P1");
+  const repeated=forecastFixture();repeated.sources.demo.products.push({...repeated.sources.demo.products[0]});
+  for(const fn of [c.forecastSnapshots,c.buildActionList]){const r=fn(repeated);assert.strictEqual(r.ok,false);assert.deepStrictEqual([r.rows.length,r.csv,r.markdown],[0,"",""])}
+});
+t("L12 低评分触发与既有55分和60分边界一致",()=>{
+  const s=forecastFixture();s.sources.demo.products[0].demandScore=0;s.sources.demo.products[0].competitorCount=20;
+  let x=c.buildActionList(s).rows[0];assert.strictEqual(x.score,30);assert.deepStrictEqual(Array.from(x.reasonCodes),["LOW_WEIGHTED_SCORE"]);
+  s.settings.weights={demand:100,competition:0,logistics:0};s.sources.demo.products[0].demandScore=55;x=c.buildActionList(s).rows[0];
+  assert.strictEqual(x.score,55);assert.strictEqual(x.level,"P2");
+  s.sources.demo.products[0].demandScore=54.9;x=c.buildActionList(s).rows[0];assert.strictEqual(x.score,54.9);assert.strictEqual(x.level,"P1");
+  Object.assign(s.sources.demo.products[0],{demandScore:90,competitorCount:31,purchasePrice:75,sales30:500,rating:4.7});
+  x=c.buildActionList(s,{scoreMode:"rule"}).rows[0];assert.strictEqual(x.ruleScore,60);assert.strictEqual(x.reasonCodes.includes("LOW_RULE_SCORE"),false);
+  s.sources.demo.products[0].rating=4.4;x=c.buildActionList(s,{scoreMode:"rule"}).rows[0];assert.strictEqual(x.ruleScore,56);assert.strictEqual(x.reasonCodes.includes("LOW_RULE_SCORE"),true)
+});
+t("L13 切换来源只读取当前商品且两个接口支持冻结状态",()=>{
+  const s=forecastFixture();s.sources.imported.products=[{...s.sources.demo.products[0],id:"I",name:"导入商品",riskLevel:"high"}];s.activeSource="imported";
+  function freezeTree(x){if(x&&typeof x==="object"){Object.values(x).forEach(freezeTree);Object.freeze(x)}return x}
+  freezeTree(s);const r=c.buildActionList(s),f=c.forecastSnapshots(s);
+  assert.deepStrictEqual(Array.from(r.rows,x=>[x.productId,x.level,x.score]),[["I","P0",90]]);assert.strictEqual(r.source,"已导入");
+  assert.deepStrictEqual(Array.from(f.rows,x=>[x.productId,x.sampleCount,x.predictionValue]),[["I",0,null],["I",0,null],["I",0,null]]);assert.strictEqual(f.endDate,null)
+});
+t("W01 新面板入口、HTML转义和Markdown预览",()=>{
+  const s=forecastFixture();s.sources.demo.products[0].name="<img src=x> | [商品";s.markets[0].name="<市场>";
+  const {element:el}=reviewPage(s);
+  assert.match(el("#view-trends").innerHTML,/趋势预测/);assert.match(el("#nav").innerHTML,/data-view="actions"/);assert.match(el("#view-overview").innerHTML,/查看行动清单/);
+  for(const id of ["#forecastTable","#actionTable"]){assert.match(el(id).innerHTML,/&lt;img src=x&gt;/);assert.doesNotMatch(el(id).innerHTML,/<img/)}
+  assert.match(el("#actionTable").innerHTML,/&lt;市场&gt;/);assert.match(el("#forecastProduct").innerHTML,/&lt;img/);assert.match(el("#actionMarket").innerHTML,/&lt;市场&gt;/);
+  assert.match(el("#forecastMarkdown").value,/^# 趋势预测/);assert.match(el("#actionMarkdown").value,/^# 选品行动清单/);assert.strictEqual(el("#forecastSource").textContent,"演示数据")
+});
+t("W02 面板筛选、下载、复制复用纯函数且不写状态",()=>{
+  const s=forecastFixture();let copied="";const {element:el,downloads,storage}=reviewPage(s,undefined,undefined,{navigator:{clipboard:{writeText(text){copied=text}}}}),writes=storage.writes.length;
+  el("#forecastProduct").value="A";el("#forecastProduct").onchange();el("#forecastDays").value="7";el("#forecastDays").onchange();
+  el("#forecastCsv").onclick();el("#forecastCopy").onclick();const f=c.forecastSnapshots(s,{days:7,productId:"A"});assert.strictEqual(downloads[0].text,f.csv);assert.strictEqual(copied,f.markdown);
+  el("#actionMarket").value="t";el("#actionMarket").onchange();el("#actionLevel").value="P2";el("#actionLevel").onchange();el("#actionMode").value="rule";el("#actionMode").onchange();
+  el("#actionCsv").onclick();el("#actionCopy").onclick();const a=c.buildActionList(s,{marketId:"t",level:"P2",scoreMode:"rule"});assert.strictEqual(downloads[1].text,a.csv);assert.strictEqual(copied,a.markdown);
+  assert.deepStrictEqual(downloads.map(x=>x.name),["crossborder-forecast.csv","crossborder-actions.csv"]);assert.strictEqual(storage.writes.length,writes)
+});
+t("W03 来源切换清空旧面板并禁止空清单下载",()=>{
+  const {element:el,downloads}=reviewPage(forecastFixture());el("#sourceSelect").value="imported";el("#sourceSelect").onchange();
+  assert.match(el("#forecastTable").innerHTML,/暂无可预测商品/);assert.match(el("#actionTable").innerHTML,/暂无行动清单/);
+  assert.strictEqual(el("#forecastSource").textContent,"已导入");assert.strictEqual(el("#actionSource").textContent,"已导入");
+  assert.strictEqual(el("#forecastCsv").disabled,true);assert.strictEqual(el("#actionCsv").disabled,true);
+  el("#forecastCsv").onclick();el("#actionCsv").onclick();assert.strictEqual(downloads.length,0);assert.doesNotMatch(el("#actionMarkdown").value,/普通商品/)
+});
+t("W04 两种报告复制失败均展开并选中全文",()=>{
+  const {element:el}=reviewPage(forecastFixture());
+  for(const prefix of ["forecast","action"]){
+    let selected="",focused=0;const area=el("#"+prefix+"Markdown");area.focus=()=>focused++;area.select=()=>selected=area.value;
+    el("#"+prefix+"Copy").onclick();assert.strictEqual(el("#"+prefix+"Preview").open,true);assert.strictEqual(focused,1);assert.strictEqual(selected,area.value);assert(selected.length>100)
+  }
+});
+t("W05 全缺数据与样本不足的页面明确显示空态",()=>{
+  const s=forecastFixture([]);s.sources.demo.products=[{id:"N",name:"待补",marketId:"t"}];const {element:el}=reviewPage(s);
+  assert.match(el("#forecastTable").innerHTML,/样本不足/);assert.match(el("#forecastTable").innerHTML,/无法预测/);assert.match(el("#actionNotice").textContent,/数据不足/);assert.strictEqual(el("#actionCsv").disabled,true);
+  assert.match(el("#actionTable").innerHTML,/暂无行动清单/)
+});
 console.log("TOTAL PASS "+pass);if(process.exitCode)process.exit(process.exitCode);
