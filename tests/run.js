@@ -25,7 +25,8 @@ t("数组旧状态也能迁移",()=>{const s=c.migrateState([{id:"array-old",nam
 const key="commerceos-demo-state-v3",when=Date.parse("2026-12-27T12:00:00Z");
 function storageFor(current,failAt){
   const data=new Map([[key,JSON.stringify(current)]]),writes=[];
-  return {writes,getItem:k=>data.get(k)??null,setItem(k,v){
+  return {writes,get length(){return data.size},key:i=>Array.from(data.keys())[i]??null,
+    getItem:k=>data.get(k)??null,removeItem:k=>data.delete(k),setItem(k,v){
     writes.push(k);
     if(writes.length===failAt)throw new Error("存储空间不足");
     data.set(k,v)
@@ -712,7 +713,7 @@ t("r5-P1 恢复后的 1e-7 小汇率市场经表单保存路径只改名称也�
   assert.strictEqual(s.markets[0].name,"只改了名称");
 });
 // A-v3.2 独立复审。用内存中的页面元素和下载接收器驱动单文件的实际事件处理函数。
-function reviewPage(state=c.defaultState(),savedTools,storageOverride){
+function reviewPage(state=c.defaultState(),savedTools,storageOverride,browser={}){
   const elements=new Map(),downloads=[],storage=storageOverride||storageFor(state);
   if(savedTools)storage.setItem(key+"-tools",JSON.stringify(savedTools));
   function element(selector){
@@ -726,8 +727,8 @@ function reviewPage(state=c.defaultState(),savedTools,storageOverride){
     querySelectorAll(){return[]},addEventListener(){},createElement(tag){
       assert.strictEqual(tag,"a");return{click(){downloads.push({name:this.download,text:this.href})}}
     }};
-  const window={localStorage:storage};
-  vm.runInNewContext(script,{window,document,console,Date,clearTimeout(){},setTimeout(){},
+  const window={localStorage:storage,confirm:browser.confirm};
+  vm.runInNewContext(script,{...browser,window,document,console,Date,clearTimeout(){},setTimeout(){},
     Blob:class{constructor(parts){this.text=parts.join("")}},URL:{createObjectURL:blob=>blob.text,revokeObjectURL(){}}});
   return{element,downloads,storage}
 }
@@ -1640,4 +1641,207 @@ t("R2-P2-04 UTC 跨四位年份拒绝解析和恢复，合法边界保留",()=>{
       assert.deepStrictEqual([imported.added,imported.skipped,s.sources.imported.competitors.length],[0,1,0]);
     }finally{JSON.parse=realParse}
   });
+// R3：只给需要读取本地文件的用例提供 FileReader，沿用实际的恢复、保存和下载事件。
+function filePage(state,tools,storage,confirm){
+  return reviewPage(state,tools,storage,{confirm,FileReader:class{
+    readAsText(file,encoding){assert.strictEqual(encoding,"UTF-8");this.result=file.content;this.onload()}
+  }})
+}
+function loadJsonFile(page,selector,content){
+  const input=page.element(selector);
+  input.files=[{name:"local.json",size:Buffer.byteLength(content),content}];input.onchange()
+}
+t("R3-P1-01 换币恢复后立即及刷新均禁导出，合法重导解除隔离",()=>{
+  const before=c.defaultState(),next=c.defaultState(),old={name:"oldUSD",market:" US ",price:12};
+  next.markets.find(m=>m.id==="us").currency="JPY";
+  const page=filePage(before,{matrix:{rows:[old]}});
+  page.element("#mxExport").onclick();assert.match(page.downloads.pop().text,/"币种","USD"/);
+  loadJsonFile(page,"#stateFile",JSON.stringify(next));
+  const {storage}=page;
+  assert.strictEqual(JSON.parse(storage.getItem(key)).markets.find(m=>m.id==="us").currency,"JPY");
+  function blocked(p){
+    p.element("#mxExport").onclick();assert.strictEqual(p.downloads.length,0);
+    assert.match(p.element("#mxTable").innerHTML,/冲突.*重新导入/);
+    const rows=JSON.parse(storage.getItem(key+"-tools")).matrix.rows;
+    assert.deepStrictEqual([rows[0].currency,rows[0].price,rows[0].marketConflict],["USD",12,true]);
+    assert.strictEqual(c.scoreMatrix(rows,next.markets).metrics.length,0)
+  }
+  blocked(page);
+  const reload=filePage(undefined,undefined,storage);blocked(reload);
+  reload.element("#mxImportText").value=JSON.stringify([{...comp,currency:"JPY",price:1500}]);
+  reload.element("#mxImportBtn").onclick();reload.element("#mxExport").onclick();
+  assert.strictEqual(reload.downloads.length,1);assert.match(reload.downloads[0].text,/"币种","JPY"/);
+  assert.match(reload.downloads[0].text,/价格优势（原始值）",1500/);assert.doesNotMatch(reload.downloads[0].text,/oldUSD/);
+  assert.strictEqual(JSON.parse(storage.getItem(key+"-tools")).matrix.rows[0].marketConflict,undefined)
+});
+t("R3-P1-01 原币种先补齐，市场消失后重建仍隔离，纯手填不受影响",()=>{
+  const s=c.defaultState(),store=storageFor(s),next=c.defaultState();
+  const tools={matrix:{rows:[{market:"US",price:12},{name:"手填",price:9}]},title:{text:"原文"}};
+  store.setItem(key+"-tools",JSON.stringify(tools));
+  const read=()=>JSON.parse(store.getItem(key+"-tools"));
+  const same=c.restoreState(JSON.stringify(s),s,store,when);assert(same.ok,same.message);
+  assert.strictEqual(read().matrix.rows[0].currency,"USD");assert(!read().matrix.rows[0].marketConflict);
+  next.markets=next.markets.filter(m=>m.id!=="us");next.sources.demo.products=[];
+  const removed=c.restoreState(JSON.stringify(next),same.state,store,when);assert(removed.ok,removed.message);
+  assert.strictEqual(read().matrix.rows[0].marketConflict,true);
+  assert(c.restoreState(JSON.stringify(s),removed.state,store,when).ok);
+  assert.strictEqual(c.scoreMatrix([read().matrix.rows[0]],s.markets).ok,false);
+  assert.deepStrictEqual(read().matrix.rows[1],tools.matrix.rows[1]);assert.deepStrictEqual(read().title,tools.title)
+});
+t("R3-P1-01 隔离写入或主档写入失败时保留原矩阵和原状态",()=>{
+  const s=c.defaultState(),next=c.defaultState(),raw=JSON.stringify({matrix:{rows:[{market:"us",price:12}]}});
+  next.markets[0].currency="JPY";
+  for(const failAt of [3,4]){
+    const store=storageFor(s,failAt);store.setItem(key+"-tools",raw);
+    const r=c.restoreState(JSON.stringify(next),s,store,when);
+    assert.strictEqual(r.ok,false);assert.match(r.message,/失败/);
+    assert.strictEqual(store.getItem(key),JSON.stringify(s));assert.strictEqual(store.getItem(key+"-tools"),raw)
+  }
+});
+t("R3-P1-02 JSON 同名键整批拒绝，竞品和矩阵零写入",()=>{
+  const s=c.defaultState();c.importCompetitors(s,JSON.stringify([comp]),"json");
+  const good=JSON.stringify({...comp,productId:"new"}),target=JSON.stringify({...comp,price:1500,currency:"USD"});
+  const page=filePage(s,{matrix:{rows:[comp]}}),count=page.storage.writes.length,before=JSON.stringify(s);
+  for(const [field,first] of [["currency","JPY"],["market","jp"],["price",12],["productId","other"],["sales",3],["curr\\u0065ncy","JPY"]]){
+    const file="["+good+',{ "'+field+'":'+JSON.stringify(first)+","+target.slice(1)+"]";
+    const r=c.importCompetitors(s,file,"json");
+    assert.deepStrictEqual([r.rows.length,r.added,r.updated,r.merged],[0,0,0,0],field);
+    assert.match(r.errors[0],/字段重复/);assert(r.errors[0].includes(field.replace("\\u0065","e")));
+    assert.strictEqual(JSON.stringify(s),before);
+    loadJsonFile(page,"#competitorFile",file);assert.match(page.element("#importMsg").innerHTML,/字段重复/);
+    page.element("#mxImportText").value=file;page.element("#mxImportBtn").onclick();
+    assert.match(page.element("#mxImportMsg").innerHTML,/未导入.*字段重复/);assert.strictEqual(page.storage.writes.length,count)
+  }
+  assert.strictEqual(c.top10Concentration(s.sources.imported.competitors,"us",s.markets).prices.p50,12)
+});
+t("R3-P1-02 嵌套重复键和备份重复 ID 拒绝，转义文本和不同对象同键合法",()=>{
+  const s=c.defaultState(),store=storageFor(s),raw=JSON.stringify(s);
+  for(const [name,source,repeated] of [["id",'"id":"us"','"id":"jp","id":"us"'],["currency",'"currency":"USD"','"currency":"JPY","currency":"USD"'],["price",'"price":89','"pr\\u0069ce":10,"price":89']]){
+    const file=raw.replace(source,repeated);assert.notStrictEqual(file,raw);
+    const r=c.restoreState(file,s,store,when);assert.strictEqual(r.ok,false);assert.match(r.message,/字段重复/);assert(r.message.includes(name))
+  }
+  assert.strictEqual(store.writes.length,0);
+  const row=JSON.stringify(comp);
+  for(const file of ['{"markets":[{"id":"jp","id":"us","currency":"USD"}],"competitors":['+row+']}',
+      '{"currency":"JPY","currency":"USD","competitors":['+row+']}',
+      '[{"extra":[{"a":1,"a":2}],'+row.slice(1)+']']){
+    const r=c.parseCompetitorImport(file,"json",false,s.markets);
+    assert.strictEqual(r.rows.length,0);assert.match(r.errors[0],/字段重复/)
+  }
+  const title='说明 "price":1, "price":2 } { \\"currency" : 7',extra=[{price:1},{price:2}];
+  const r=c.parseCompetitorImport(JSON.stringify([{...comp,title,extra},{...comp,productId:"second"}]),"json",false,s.markets);
+  assert.strictEqual(r.errors.length,0);assert.strictEqual(r.rows.length,2);assert.strictEqual(r.rows[0].title,title)
+});
+t("R3-P1-02 本机旧档和工具缓存遇重名键时保留原文，禁止沿用末值",()=>{
+  const s=c.defaultState(),store=storageFor(s);
+  const raw=JSON.stringify(s).replace('"id":"us"','"id":"jp","id":"us"');store.setItem(key,raw);
+  const session=c.openSession({localStorage:store},when);
+  assert.strictEqual(session.quarantineRaw,raw);assert.match(session.marketIssues[0].reason,/字段重复/);
+  const cache='{"matrix":{"rows":[{"market":"us","price":1500,"currency":"JPY","currency":"USD"}]}}';
+  const other=storageFor(s);other.setItem(key+"-tools",cache);
+  const page=reviewPage(s,undefined,other);
+  page.element("#mxExport").onclick();assert.strictEqual(page.downloads.length,0);assert.match(page.element("#mxTable").innerHTML,/重新导入/);
+  assert(other.writes.some(k=>k.startsWith(key+"-tools-broken-")&&other.getItem(k)===cache));
+  const reload=reviewPage(s,undefined,other);reload.element("#mxExport").onclick();assert.strictEqual(reload.downloads.length,0)
+});
+t("R3-P1-03 旧档币种别名先校验再去重，统计和报告只用美元 12",()=>{
+  for(const extra of [{Currency:"JPY"},{CURRENCY:"JPY"},{币种:"JPY"},{currency:"USD",币种:"JPY"},
+      {Currency:"USD",CURRENCY:"USD"},{Currency:null},{币种:["USD"]},{Currency:"未知"},{市场:"jp"}]){
+    const s=c.defaultState();s.sources.demo.competitors=[comp,{...comp,market:"US",price:1500,...extra}];
+    const store=storageFor(s),session=c.openSession({localStorage:store},when),state=session.state,rows=state.sources.demo.competitors;
+    assert.deepStrictEqual(Array.from(rows,x=>x.price),[12],JSON.stringify(extra));
+    assert.match(session.marketIssues[0].reason,/市场|币种/);assert.strictEqual(session.quarantineRaw,JSON.stringify(s));
+    const q=c.top10Concentration(rows,"us",state.markets).prices;assert.deepStrictEqual([q.p25,q.p50,q.p75],[12,12,12]);
+    const report=c.buildSelectionReport({products:state.sources.demo.products.slice(0,1),competitors:rows,markets:state.markets});
+    assert.match(report.csv,/,12,12,12,/);assert.match(report.html,/P50 12/);assert.doesNotMatch(report.csv,/1500/)
+  }
+});
+t("R3-P1-03 旧档与矩阵共用市场币种别名，合法单别名保留，冲突禁导出",()=>{
+  const s=c.defaultState(),row={...comp," 市场 ":" Us "," Currency ":" usd "};delete row.market;
+  s.sources.imported.competitors=[row];
+  const state=c.migrateState(s),good=state.sources.imported.competitors[0];
+  assert.deepStrictEqual([good.market,good.currency,good.price],["us","USD",12]);
+  const page=reviewPage(s,{matrix:{rows:[row]}});page.element("#mxExport").onclick();
+  assert.match(page.downloads[0].text,/"市场","us"[\s\S]*"币种","USD"/);
+  for(const extra of [{币种:"JPY"},{Currency:"JPY"},{currency:"USD",CURRENCY:"JPY"},{市场:"jp"}]){
+    assert.strictEqual(c.scoreMatrix([{...comp,...extra}],s.markets).ok,false);
+    assert.strictEqual(c.top10Concentration([{...comp,...extra}],"us",s.markets).prices.p50,null);
+    const bad=reviewPage(s,{matrix:{rows:[{...comp,...extra}]}});
+    bad.element("#mxExport").onclick();assert.strictEqual(bad.downloads.length,0);
+    assert.match(bad.element("#mxTable").innerHTML,/币种|市场/)
+  }
+});
+t("R3-P2-01 百分号前的型号完整保留，独立 100% 仍剔除",()=>{
+  for(const model of ["X100","AX100","VX100","1100","100.5"]){
+    const title=model+"% waterproof";
+    assert.deepStrictEqual(Array.from(c.findBannedWords(title,"xiaohongshu")),[],title);
+    const r=c.optimizeTitle(title+" 100%","xiaohongshu");
+    assert.deepStrictEqual(Array.from(r.keywords),[model.toLowerCase(),"waterproof"]);
+    assert.deepStrictEqual(Array.from(r.blocked,x=>x.word),["100%"])
+  }
+  assert.deepStrictEqual(Array.from(c.optimizeTitle("100% waterproof","xiaohongshu").keywords),["waterproof"])
+});
+t("R3-P2-02 残缺重复配置保留唯一有效市场，来源不明记录单独隔离",()=>{
+  for(const bad of [{id:"US"},{id:" US ",currency:"JPY"}]){
+    const s=c.defaultState();s.markets.unshift(bad);
+    const original=s.sources.demo.products[0];s.sources.demo.products.push({...original,id:"confirmed",currency:"USD"});
+    c.ensureTodaySnapshot(s,"demo",when);
+    s.sources.imported.competitors=[{...comp,Currency:"USD"},{...comp,market:"US",price:1500},{...comp,market:"jp",price:1800}];
+    const store=storageFor(s),session=c.openSession({localStorage:store},when),state=session.state;
+    assert.strictEqual(state.markets.length,8);assert.deepStrictEqual(Array.from(state.markets.filter(m=>m.id==="us"),m=>m.currency),["USD"]);
+    assert.strictEqual(session.quarantineRaw,JSON.stringify(s));
+    assert(session.marketIssues.some(x=>x.reason.includes("市场名称")));assert(session.marketIssues.some(x=>/币种.*隔离|隔离.*币种/.test(x.reason)));
+    assert.deepStrictEqual(Array.from(state.sources.imported.competitors,x=>[x.market,x.price]),[["us",12],["jp",1800]]);
+    for(const [list,field] of [[state.sources.demo.products,"id"],[state.sources.demo.snapshots,"productId"]]){
+      assert(!list.some(x=>x[field]===original.id));assert(list.some(x=>x[field]==="confirmed"))
+    }
+    const page=reviewPage(s,{matrix:{rows:[{market:"US",price:1500}]}});
+    page.element("#mxExport").onclick();assert.strictEqual(page.downloads.length,0);
+    assert.strictEqual(JSON.parse(page.storage.getItem(key+"-tools")).matrix.rows[0].marketConflict,true)
+  }
+  const same=c.defaultState();same.markets.push({id:"US",currency:"usd"});same.sources.demo.competitors=[comp];
+  const result=c.migrateStateWithReport(same);assert.strictEqual(result.droppedMarkets.length,1);
+  assert.strictEqual(result.state.sources.demo.products.length,4);assert.strictEqual(result.state.sources.demo.competitors[0].price,12)
+});
+t("R3-P2-03 隔离原档跨快照、刷新和恢复可下载，与恢复前备份分开",()=>{
+  const s=c.defaultState();s.markets.push({...s.markets[0],id:"US",currency:"JPY"});
+  const raw=JSON.stringify(s,null,2),store=storageFor(s);store.setItem(key,raw);
+  const first=filePage(undefined,undefined,store);first.element("#recordSnapshot").onclick();
+  const saved=store.getItem(key);assert.notStrictEqual(saved,raw);
+  function verify(page){
+    page.element("#overviewPeriod").onchange();
+    assert.match(page.element("#overviewConclusion").innerHTML,/下载隔离前存档/);
+    page.element("#downloadQuarantine").onclick();const file=page.downloads.pop();
+    assert.match(file.name,/before-quarantine/);assert.strictEqual(file.text,raw)
+  }
+  const reload=filePage(undefined,undefined,store);verify(reload);
+  const next=c.defaultState();next.settings.weights={demand:10,competition:0,logistics:90};
+  loadJsonFile(reload,"#stateFile",JSON.stringify(next));assert.strictEqual(JSON.parse(store.getItem(key)).settings.weights.logistics,90);
+  verify(reload);reload.element("#exportPrevious").onclick();const previous=reload.downloads.pop();
+  assert.match(previous.name,/before-restore/);assert.deepStrictEqual(JSON.parse(previous.text),JSON.parse(saved));
+  verify(filePage(undefined,undefined,store))
+});
+t("R3-P2-03 旧版无索引时找回最近隔离原档，跳过损坏文件和普通备份",()=>{
+  const s=c.defaultState(),store=storageFor(s),prefix=key+"-broken-";
+  s.markets.push({...s.markets[0],id:"US",currency:"JPY"});
+  store.setItem(prefix+"10",JSON.stringify(s));s.sources.demo.competitors=[comp];
+  const latest=JSON.stringify(s,null,2);store.setItem(prefix+"20",latest);
+  store.setItem(prefix+"30","{bad");store.setItem(key+"-before-restore",JSON.stringify(c.defaultState()));
+  const page=reviewPage(undefined,undefined,store);
+  page.element("#downloadQuarantine").onclick();assert.strictEqual(page.downloads[0].text,latest);
+  assert.deepStrictEqual(JSON.parse(store.getItem(key+"-quarantine")),{time:20,key:prefix+"20"});
+  assert.strictEqual(store.getItem(prefix+"30"),"{bad")
+});
+t("R3-P2-03 仅确认后清除隔离原档，保留当前存档和恢复前备份",()=>{
+  const s=c.defaultState();s.sources.demo.competitors=[{...comp,currency:"JPY"}];
+  const store=storageFor(s);store.setItem(key+"-before-restore","previous");
+  let allow=false,asked=0;
+  const page=filePage(undefined,undefined,store,()=>{asked++;return allow});
+  page.element("#recordSnapshot").onclick();const saved=store.getItem(key);
+  const original=store.writes.find(k=>k.startsWith(key+"-broken-"));assert(original);
+  page.element("#clearQuarantine").onclick();assert.strictEqual(asked,1);assert.strictEqual(store.getItem(original),JSON.stringify(s));
+  allow=true;page.element("#clearQuarantine").onclick();assert.strictEqual(asked,2);assert.strictEqual(store.getItem(original),null);
+  assert.strictEqual(store.getItem(key),saved);assert.strictEqual(store.getItem(key+"-before-restore"),"previous");
+  assert.doesNotMatch(reviewPage(undefined,undefined,store).element("#overviewConclusion").innerHTML,/下载隔离前存档/)
+});
 console.log("TOTAL PASS "+pass);if(process.exitCode)process.exit(process.exitCode);

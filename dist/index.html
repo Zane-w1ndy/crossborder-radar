@@ -163,6 +163,20 @@ function normProduct(p,src,i){
     id:String(p.id||("SKU-"+(src||"demo")+"-"+((i||0)+1))).slice(0,80),name:String(p.name||"未命名商品").slice(0,120),tag:String(p.tag||"").slice(0,200),icon:String(p.icon||"◇").slice(0,4),marketId:marketKey(p.marketId||p.market).slice(0,40),price:present(p.price)?Number(p.price):null,purchasePrice:present(p.purchasePrice)?Number(p.purchasePrice):null,weightKg:present(p.weightKg)?Number(p.weightKg):null,sales30:present(p.sales30!=null?p.sales30:p.sales)?Number(p.sales30!=null?p.sales30:p.sales):null,rating:present(p.rating)?Number(p.rating):null,ratingCount:present(p.ratingCount)?Number(p.ratingCount):null,demandScore:present(p.demandScore)?Number(p.demandScore):null,competitorCount:present(p.competitorCount)?Number(p.competitorCount):null,riskLevel:["low","medium","high"].indexOf(p.riskLevel)>=0?p.riskLevel:null,status:status,source:src||"demo",updatedAt:p.updatedAt||null}}
 function marketKey(value){return String(value==null?"":value).trim().toLowerCase()}
 function currencyKey(value){return String(value==null?"":value).trim().toUpperCase()}
+// 在规范化或去重前读取所有别名，保留「省略币种」与「显式非法币种」的区别。
+function marketReference(row){
+  var ref={};
+  for(var key of Object.keys(row||{})){
+    var name=key.trim().toLowerCase(),field=ALIASES.market.includes(name)?"market":ALIASES.currency.includes(name)?"currency":"";
+    if(!field)continue;
+    if(Object.hasOwn(ref,field))return{error:(field==="market"?"市场":"币种")+"字段重复，请只保留一个"};
+    ref[field]=row[key]
+  }
+  if(ref.market!=null&&typeof ref.market!=="string"&&!finite(ref.market))return{error:"市场字段必须是文本或数字"};
+  ref.market=marketKey(ref.market);
+  if(typeof ref.currency==="string")ref.currency=currencyKey(ref.currency);
+  return ref
+}
 // 配置与引用共用同一个键。发现重复时不允许按数组顺序挑选币种。
 function marketIndex(markets){
   var byId=new Map(),conflicts=new Set();
@@ -281,14 +295,29 @@ function saveProductRecord(state,values,old,src){
 }
 function normComp(x,src){x=x||{};var o={};FIELDS.forEach(function(k){o[k]=x[k]==null?"":x[k]});o.market=marketKey(o.market).slice(0,40);if(Object.hasOwn(x,"currency"))o.currency=currencyKey(x.currency);o.store=String(o.store).slice(0,100);o.productId=String(o.productId).trim().slice(0,80);o.title=String(o.title).slice(0,200);o.source=String(o.source).slice(0,200);o.captureTime=String(o.captureTime).slice(0,40);o.notes=String(o.notes).slice(0,500);["price","sales","rating","ratingCount","weightKg"].forEach(function(k){if(k==="sales"||k==="ratingCount"){var n=parseCountValue(o[k]);o[k]=n===undefined||n===null?null:n}else o[k]=parseDecimalNumber(o[k])});return o}
 function normalizeMarkets(list){
-  var markets=[],dropped=[],index=marketIndex(list);
+  var valid=[],markets=[],dropped=[],uncertain=new Set();
   (Array.isArray(list)?list:[]).forEach(function(m,i){
     var r=validateMarketValues(m),id=record(m)&&m.id!=null?String(m.id):"(无 ID)",name=record(m)&&m.name!=null?String(m.name):"(未命名)";
     if(!r.ok){dropped.push({index:i,id:id,name:name,field:r.field,reason:r.message});return}
-    if(index.conflicts.has(r.value.id)){dropped.push({index:i,id:id,name:name,field:"mi",reason:"市场 ID 冲突，已隔离该市场及关联商品和竞品："+r.value.id});return}
-    markets.push(r.value)
+    valid.push({index:i,value:r.value})
   });
-  return{markets:markets,dropped:dropped,conflicts:index.conflicts}
+  // 只有有效配置参与 ID 冲突判定。残缺同名项仅影响无法确认币种的关联记录。
+  var index=marketIndex(valid.map(function(entry){return entry.value}));
+  dropped.forEach(function(d){
+    var bad=list[d.index],id=marketKey(bad&&bad.id),good=index.byId.get(id);
+    if(!good)return;
+    var ref=marketReference(bad);
+    if(ref.error||typeof ref.currency!=="string"||ref.currency!==currencyKey(good.currency)){
+      uncertain.add(id);
+      d.reason+="，保留有效市场 "+id+"，已隔离无法确认币种的关联记录"
+    }
+  });
+  valid.forEach(function(entry){
+    var m=entry.value;
+    if(index.conflicts.has(m.id)){dropped.push({index:entry.index,id:list[entry.index].id,name:m.name,field:"mi",reason:"市场 ID 冲突，已隔离该市场及关联商品和竞品："+m.id});return}
+    markets.push(m)
+  });
+  return{markets:markets,dropped:dropped,conflicts:index.conflicts,uncertain:uncertain}
 }
 function migrateStateWithReport(x){
   var s=defaultState(),v=Array.isArray(x)?{products:x}:record(x)?x:{};
@@ -301,24 +330,35 @@ function migrateStateWithReport(x){
     if(b){
       if(Array.isArray(b.products)||v.sources)bucket.products=Array.isArray(b.products)?b.products.map(function(p,i){return normProduct(p,src,i)}):[];
       if(Array.isArray(b.competitors)){
-        var rows=b.competitors.filter(function(c){
-          if(nm.conflicts.has(marketKey(c&&c.market)))return false;
-          if(c&&Object.hasOwn(c,"currency")){
-            var error=marketCurrencyError(c,index);
-            if(error){issues.push({name:"竞品 "+String(c.productId||""),reason:error});return false}
-          }
-          return true
+        var rows=[];
+        b.competitors.forEach(function(c){
+          var ref=marketReference(c);
+          if(nm.conflicts.has(ref.market))return;
+          // 无币种旧档允许保留尚未建档的市场引用，但不能给歧义来源推断币种。
+          var error=ref.error;
+          if(!error&&Object.hasOwn(ref,"currency"))error=marketCurrencyError(ref,index);
+          else if(!error&&nm.uncertain.has(ref.market))error="同名配置的来源币种不明，已隔离";
+          if(error){issues.push({name:"竞品 "+String(c&&c.productId||""),reason:error});return}
+          rows.push(normComp({...c,...ref},src))
         });
-        bucket.competitors=mergeCompetitors([],rows.map(function(c){return normComp(c,src)}))
+        bucket.competitors=mergeCompetitors([],rows)
       }
       if(v.sources){
         bucket.snapshots=Array.isArray(b.snapshots)?b.snapshots.filter(function(z){return z&&dateOnly(z.date)}):[];
         bucket.updatedAt=b.updatedAt||null
       }
     }
-    if(nm.conflicts.size){
-      var blockedIds=new Set(bucket.products.filter(function(p){return nm.conflicts.has(p.marketId)}).map(function(p){return p.id}));
-      bucket.products=bucket.products.filter(function(p){return !blockedIds.has(p.id)});
+    if(nm.conflicts.size||nm.uncertain.size){
+      var blockedIds=new Set();
+      bucket.products=bucket.products.filter(function(p,i){
+        if(nm.uncertain.has(p.marketId)){
+          var ref=marketReference(b&&b.products&&b.products[i]);
+          ref.market=p.marketId;
+          if(!ref.error&&Object.hasOwn(ref,"currency")&&!marketCurrencyError(ref,index))return true;
+          issues.push({name:"商品 "+p.id,reason:"同名配置的来源币种不明或不符，已隔离商品及关联快照"})
+        }else if(!nm.conflicts.has(p.marketId))return true;
+        blockedIds.add(p.id);return false
+      });
       bucket.snapshots=bucket.snapshots.filter(function(z){return !blockedIds.has(z.productId)})
     }
   });
@@ -328,29 +368,74 @@ function migrateStateWithReport(x){
   }
   s.activeSource=v.activeSource==="imported"?"imported":"demo";s.lastUpdated=v.lastUpdated||null;
   if(issues.length)Object.defineProperty(s,"marketIssues",{value:issues,enumerable:false,configurable:true});
-  return{state:s,droppedMarkets:nm.dropped,conflicts:nm.conflicts,quarantined:nm.conflicts.size>0||issues.length>nm.dropped.length}
+  return{state:s,droppedMarkets:nm.dropped,conflicts:nm.conflicts,uncertain:nm.uncertain,quarantined:issues.length>0}
 }
 function migrateState(x){return migrateStateWithReport(x).state}
 // 读取旧存档允许迁移，用户主动恢复文件时另行严格校验。
 function memoryStorage(){
   var data=new Map();
-  return{memoryOnly:true,getItem:function(k){return data.has(k)?data.get(k):null},setItem:function(k,v){data.set(k,v)}}
+  return{memoryOnly:true,getItem:function(k){return data.has(k)?data.get(k):null},setItem:function(k,v){data.set(k,v)},removeItem:function(k){data.delete(k)}}
 }
-// 旧矩阵可能已把日元价格标成美元。保留原行并标记隔离，重建同名市场也不能解除。
-function quarantineMatrix(storage,key,conflicts){
-  if(!conflicts.size)return;
-  var raw=storage.getItem(key),saved,changed=false;
-  if(!raw)return;
-  try{saved=JSON.parse(raw)}catch(e){return}
-  if(!saved||!saved.matrix||!Array.isArray(saved.matrix.rows))return;
+// 在切换市场前锁定旧矩阵的原币种。已有隔离标记只能随原行一起被替换或删除。
+function protectMatrix(saved,markets,nextMarkets,uncertain){
+  if(!saved||!saved.matrix||!Array.isArray(saved.matrix.rows))return false;
+  var original=marketIndex(markets),target=nextMarkets&&marketIndex(nextMarkets),changed=false;
   saved.matrix.rows.forEach(function(row){
-    if(record(row)&&conflicts.has(marketKey(row.market))&&row.marketConflict!==true){row.marketConflict=true;changed=true}
+    if(!record(row)||row.marketConflict===true)return;
+    var ref=marketReference(row);
+    if(!ref.error&&!ref.market)return;
+    var config=original.byId.get(ref.market),missing=!Object.hasOwn(ref,"currency");
+    var blocked=ref.error||!config||(missing&&uncertain&&uncertain.has(ref.market));
+    if(!blocked&&missing){
+      row.currency=ref.currency=currencyKey(config.currency);changed=true
+    }
+    if(blocked||marketCurrencyError(ref,original)||(target&&marketCurrencyError(ref,target))){
+      row.marketConflict=true;changed=true
+    }
   });
-  if(changed)storage.setItem(key,JSON.stringify(saved))
+  return changed
+}
+function quarantineMatrix(storage,key,migrated){
+  if(migrated&&!migrated.conflicts.size&&!migrated.uncertain.size)return;
+  var raw=storage.getItem(key);if(!raw)return;
+  var saved;
+  try{saved=parseUniqueJson(raw)}catch(e){return} // 由 loadTools 保留损坏缓存
+  if(protectMatrix(saved,migrated?migrated.state.markets:[],null,migrated&&migrated.uncertain))storage.setItem(key,JSON.stringify(saved))
+}
+// 隔离原档独立于可被下次恢复覆盖的普通备份，索引只能指向本存档的隔离键。
+function readQuarantine(storage,key){
+  var prefix=key+"-broken-",indexKey=key+"-quarantine";
+  try{
+    var info=JSON.parse(storage.getItem(indexKey));
+    if(info&&Number.isSafeInteger(info.time)&&info.key===prefix+info.time){
+      var raw=storage.getItem(info.key);
+      if(raw!=null)return{key:info.key,time:info.time,raw:raw}
+    }
+  }catch(e){}
+  // 旧版没有索引，损坏的 JSON 也用同一前缀。仅找回能核实隔离原因的最近原档。
+  var times=[];
+  try{
+    for(var i=0;i<storage.length;i++){
+      var name=storage.key(i);
+      if(!name||!name.startsWith(prefix))continue;
+      var time=Number(name.slice(prefix.length));
+      if(Number.isSafeInteger(time)&&name===prefix+time)times.push(time)
+    }
+  }catch(e){return null}
+  for(var stamp of times.sort(function(a,b){return b-a})){
+    try{
+      var candidate=storage.getItem(prefix+stamp);
+      if(!migrateStateWithReport(parseUniqueJson(candidate)).quarantined)continue
+    }catch(e){continue}
+    var latest={key:prefix+stamp,time:stamp};
+    try{storage.setItem(indexKey,JSON.stringify(latest))}catch(e){}
+    return{key:latest.key,time:stamp,raw:candidate}
+  }
+  return null
 }
 function openSession(host,when,key){
   key=key||KEY;
-  var storage,raw,state,memory=false,quarantineRaw=null;
+  var storage,raw,state,migrated,issues=[],memory=false;
   try{
     storage=host.localStorage;
     raw=storage.getItem(key);
@@ -358,26 +443,31 @@ function openSession(host,when,key){
   }catch(e){
     return{storage:memoryStorage(),memory:true,state:defaultState()}
   }
+  var quarantine=readQuarantine(storage,key);
   try{
     if(raw==null)state=defaultState();
     else{
-      var migrated=migrateStateWithReport(JSON.parse(raw));state=migrated.state;
-      if(migrated.quarantined){
-        // 保留完整原档。备份失败时只在内存中操作，避免下次保存覆盖原档。
-        quarantineRaw=raw;
-        try{
-          storage.setItem(key+"-broken-"+String(when==null?Date.now():when),raw);
-          quarantineMatrix(storage,key+"-tools",migrated.conflicts)
-        }
-        catch(err){storage=memoryStorage();memory=true}
-      }
+      migrated=migrateStateWithReport(parseUniqueJson(raw));
+      state=migrated.state;issues=state.marketIssues||[]
     }
   }catch(e){
-    try{storage.setItem(key+"-broken-"+String(when==null?Date.now():when),raw)}
-    catch(err){storage=memoryStorage();memory=true}
-    state=defaultState()
+    state=defaultState();
+    issues=[{name:"本地存档",reason:e.message.startsWith("JSON 字段重复")?e.message:"无法解析，已载入演示数据"}]
   }
-  return{storage:storage,memory:memory,state:state,marketIssues:state.marketIssues||[],quarantineRaw:quarantineRaw}
+  if(issues.length){
+    // 同一原档反复加载时复用已有备份。备份失败时只操作内存，避免覆盖原档。
+    try{
+      if(!quarantine||quarantine.raw!==raw){
+        var time=when==null?Date.now():Number(when);
+        if(quarantine&&quarantine.time>=time)time=quarantine.time+1;
+        quarantine={key:key+"-broken-"+time,time:time,raw:raw};
+        storage.setItem(quarantine.key,raw);
+        storage.setItem(key+"-quarantine",JSON.stringify({key:quarantine.key,time:time}))
+      }
+      quarantineMatrix(storage,key+"-tools",migrated)
+    }catch(err){storage=memoryStorage();memory=true}
+  }
+  return{storage:storage,memory:memory,state:state,marketIssues:issues,quarantineRaw:quarantine&&quarantine.raw,quarantineTime:quarantine&&quarantine.time}
 }
 function loadStateFromStorage(storage,key,when){return openSession({localStorage:storage},when,key).state}
 // 恢复只接受本应用导出的完整 v3 文件。拒绝未知字段，不让迁移默认值掩盖缺损。
@@ -454,18 +544,32 @@ function validateBackup(s){
     unique(b.snapshots,function(z){return z.date+"|"+z.productId})
   })
 }
-function restoreState(text,current,storage,when){
+function restoreState(text,current,storage,when,activeTools){
   var next;
-  try{next=JSON.parse(text)}catch(e){return{ok:false,message:"无法解析状态 JSON"}}
+  try{next=parseUniqueJson(text)}catch(e){return{ok:false,message:"无法解析状态 JSON："+e.message}}
   try{validateBackup(next)}catch(e){return{ok:false,message:e.message}}
   next.lastUpdated=iso(when);
   next.sources[next.activeSource].updatedAt=next.lastUpdated;
   ensureTodaySnapshot(next,next.activeSource,when);
-  // 旧状态备份和新状态都写入成功后，调用方才能切换内存中的状态。
+  // 先在副本上处理矩阵。隔离落盘后才允许主档换币，主档写入失败则回滚矩阵。
+  var toolsKey=KEY+"-tools",previousTools,staged,wroteTools=false;
   try{
+    previousTools=storage.getItem(toolsKey);
+    staged=activeTools?clone(activeTools):previousTools?parseUniqueJson(previousTools):null;
+    var changed=protectMatrix(staged,current.markets,next.markets);
     storage.setItem(BACKUP_KEY,JSON.stringify(current));
+    if(changed){storage.setItem(toolsKey,JSON.stringify(staged));wroteTools=true}
     storage.setItem(KEY,JSON.stringify(next))
-  }catch(e){return{ok:false,message:"备份或写入失败，当前状态未替换"}}
+  }catch(e){
+    if(wroteTools){
+      try{
+        if(previousTools==null)storage.removeItem(toolsKey);
+        else storage.setItem(toolsKey,previousTools)
+      }catch(err){return{ok:false,message:"状态写入失败，当前状态未替换，矩阵缓存回滚失败，请核对币种后重新导入"}}
+    }
+    return{ok:false,message:"备份或写入失败，当前状态未替换"}
+  }
+  if(activeTools&&wroteTools)activeTools.matrix.rows=staged.matrix.rows;
   return{ok:true,state:next}
 }
 function exchangeRate(m){
@@ -651,9 +755,14 @@ var COMP_JSON_NUMBER_KEYS=(function(){
   return map
 })();
 function compJsonNumberKey(key){return typeof key==="string"&&COMP_JSON_NUMBER_KEYS[key.trim().toLowerCase()]===true}
+// 先按对象检查原文中的键，再交给原生解析器校验语法。reviver 看不到已被同名键覆盖的值。
+function parseUniqueJson(text,reviver){
+  scanJsonFields(text,false);
+  return JSON.parse(text,reviver)
+}
 function parseCompetitorJson(text){
   var missingSource=false;
-  var parsed=JSON.parse(text,function(key,value,context){
+  var parsed=parseUniqueJson(text,function(key,value,context){
     if(typeof value!=="number")return value;
     if(context&&typeof context==="object"&&typeof context.source==="string"){
       return compJsonNumberKey(key)?context.source:value
@@ -661,43 +770,39 @@ function parseCompetitorJson(text){
     missingSource=true;
     return value
   });
-  return missingSource?JSON.parse(rewriteCompetitorJsonNumbers(text)):parsed
+  return missingSource?JSON.parse(scanJsonFields(text,true)):parsed
 }
-// 旧引擎回退（只在 JSON.parse 已确认语法合法后运行）：字符串原样复制；作为对象值、且键名属于业务数值字段的裸数字 token
-// 改写成同文本的 JSON 字符串（如 1e-500 → "1e-500"），其余字符逐个保留。
-function rewriteCompetitorJsonNumbers(text){
-  var out="",i=0,n=text.length,pendingKey=null;
+// 跳过完整字符串，只有后跟冒号的字符串是键。旧引擎在语法验证后复用扫描器给业务裸数字加引号。
+function scanJsonFields(text,quoteNumbers){
+  var objects=[],out=[],last=0,i=0,n=text.length;
   while(i<n){
-    var ch=text.charAt(i);
-    if(ch==="\""){
-      var start=i;i++;
-      while(i<n){var c=text.charAt(i);if(c==="\\"){i+=2;continue}i++;if(c==="\"")break}
-      var raw=text.slice(start,i),k=i;
-      while(k<n&&/\s/.test(text.charAt(k)))k++;
-      if(k<n&&text.charAt(k)===":"){
-        try{pendingKey=JSON.parse(raw)}catch(e){pendingKey=null}
-        out+=raw+text.slice(i,k+1);i=k+1;continue
-      }
-      pendingKey=null;out+=raw;continue
+    var ch=text.charAt(i++);
+    if(ch==="{"){objects.push(null);continue}
+    if(ch==="}"){objects.pop();continue}
+    if(ch!=='"')continue;
+    var start=i-1;
+    while(i<n){var c=text.charAt(i++);if(c==="\\"){i++;continue}if(c==='"')break}
+    var end=i;
+    while(i<n&&/\s/.test(text.charAt(i)))i++;
+    if(!objects.length||text.charAt(i)!==":")continue;
+    var key=JSON.parse(text.slice(start,end)),keys=objects[objects.length-1];
+    if(!keys)objects[objects.length-1]=keys=new Set();
+    if(keys.has(key))throw new SyntaxError("JSON 字段重复：「"+key+"」，请只保留一个");
+    keys.add(key);
+    if(quoteNumbers&&compJsonNumberKey(key)){
+      i++;while(i<n&&/\s/.test(text.charAt(i)))i++;
+      if(!/[-0-9]/.test(text.charAt(i)))continue;
+      var j=i;while(i<n&&/[0-9eE+\-.]/.test(text.charAt(i)))i++;
+      out.push(text.slice(last,j),'"',text.slice(j,i),'"');last=i
     }
-    if(ch==="-"||(ch>="0"&&ch<="9")){
-      var j=i;while(j<n&&/[0-9eE+\-.]/.test(text.charAt(j)))j++;
-      var token=text.slice(i,j);
-      out+=pendingKey!==null&&compJsonNumberKey(pendingKey)?"\""+token+"\"":token;
-      i=j;pendingKey=null;continue
-    }
-    if(ch!==" "&&ch!=="\t"&&ch!=="\r"&&ch!=="\n")pendingKey=null;
-    out+=ch;i++
   }
-  return out
+  if(quoteNumbers){out.push(text.slice(last));return out.join("")}
 }
 function parseCompetitorImport(text,format,forMatrix,markets){
   var entries=[],errors=[],valid=[],index=marketIndex(markets),marketConflict=false;
   if(index.message)return{rows:[],errors:[index.message]};
   // JSON 对象可附带来源市场或整批币种。来源声明只做校验，不能覆盖本地配置。
   var sourceIndex=null,batchCurrency=null;
-  function marketFields(keys){return keys.filter(function(k){return ALIASES.market.includes(k.trim().toLowerCase())})}
-  function currencyFields(keys){return keys.filter(function(k){return /^(currency|币种)$/i.test(k.trim())})}
   function checkCurrency(x){
     var error=marketCurrencyError(x,index);if(error)return error;
     if(batchCurrency){error=marketCurrencyError({market:x.market,currency:batchCurrency.value},index);if(error)return error}
@@ -713,14 +818,20 @@ function parseCompetitorImport(text,format,forMatrix,markets){
       var j=parseCompetitorJson(text),arr=Array.isArray(j)?j:j&&Array.isArray(j.competitors)?j.competitors:[];
       if(record(j)){
         if(Object.hasOwn(j,"markets")){
-          if(!Array.isArray(j.markets)||j.markets.some(function(m){return !record(m)||typeof m.id!=="string"||!marketKey(m.id)||typeof m.currency!=="string"||!currencyKey(m.currency)}))
-            return{rows:[],errors:["文件的市场 ID 或币种无效"]};
+          if(!Array.isArray(j.markets))return{rows:[],errors:["文件的市场 ID 或币种无效"]};
+          for(var m of j.markets){
+            var unit=marketReference(m);
+            if(unit.error)return{rows:[],errors:[unit.error]};
+            if(!record(m)||typeof m.id!=="string"||!marketKey(m.id)||typeof unit.currency!=="string"||!unit.currency)
+              return{rows:[],errors:["文件的市场 ID 或币种无效"]};
+            m.currency=unit.currency
+          }
           sourceIndex=marketIndex(j.markets);
           if(sourceIndex.message)return{rows:[],errors:[sourceIndex.message]}
         }
-        var keys=currencyFields(Object.keys(j));
-        if(keys.length>1)return{rows:[],errors:["币种字段重复，请只保留一个"]};
-        if(keys.length)batchCurrency={value:j[keys[0]]}
+        var batch=marketReference(j);
+        if(batch.error)return{rows:[],errors:[batch.error]};
+        if(Object.hasOwn(batch,"currency"))batchCurrency={value:batch.currency}
       }
       if(!arr.length)errors.push("JSON 必须是非空数组");
       arr.forEach(function(x,i){entries.push({value:x,line:i+1})});
@@ -743,15 +854,12 @@ function parseCompetitorImport(text,format,forMatrix,markets){
     var x=entry.value,prefix="第 "+entry.line+" 行无效：";
     if(!record(x)){errors.push(prefix+"需要竞品对象");return}
     if(format==="json"){
-      var keys=Object.keys(x),ids=marketFields(keys),units=currencyFields(keys);
-      if(ids.length>1||units.length>1){
-        marketConflict=true;errors.push(prefix+(ids.length>1?"市场":"币种")+"字段重复，请只保留一个");return
-      }
+      var keys=Object.keys(x),ref=marketReference(x);
+      if(ref.error){marketConflict=true;errors.push(prefix+ref.error);return}
       // A21：所有已知业务别名归一后检测冲突（如 price 与「价格」同时出现），拒绝该行并显示两个字段名
       var aliasError=aliasFieldConflicts(keys);
       if(aliasError){errors.push(prefix+aliasError);return}
-      if(ids.length)x.market=x[ids[0]];
-      if(units.length)x.currency=x[units[0]];
+      Object.assign(x,ref);
       // 单一别名键归一化到规范字段（如只有「价格」时按 price 读取），不改变字段值
       keys.forEach(function(key){
         var k=String(key).trim().toLowerCase();
@@ -916,11 +1024,12 @@ function top10Concentration(rows,marketId,markets){
   if(index.message)return reject(index.message);
   for(var c of (Array.isArray(rows)?rows:[])){
     if(!c||c.productId==null)continue;
-    var market=marketKey(c.market),id=String(c.productId).trim();
+    var ref=marketReference(c),market=ref.market,id=String(c.productId).trim();
+    if(ref.error)return reject(ref.error);
     if(!market||!id||(marketId!=null&&market!==scope))continue;
     var date=dateOnly(c.captureTime);
     if(!date||date!==c.captureTime)continue;
-    var error=marketCurrencyError(c,index);if(error)return reject(error);
+    var error=marketCurrencyError(ref,index);if(error)return reject(error);
     var key=JSON.stringify([market,id]),previous=latest.get(key);
     if(!previous||date>=previous.captureTime)latest.set(key,c);
     if(!asOf||date>asOf)asOf=date
@@ -1095,16 +1204,16 @@ function scoreMatrix(input,markets){
   var index=marketIndex(markets);if(index.message)return reject(index.message);
   if(!all.length)return reject("至少填写 1 个竞品");
   // 整批校验后才取前五条。纯手填的旧矩阵可以整体不指定市场，不能和已知市场混用。
-  var market=marketKey(all[0]&&all[0].market),currency="";
-  var config=index.byId.get(market),expected=currencyKey(config&&config.currency);
-  if(market&&!expected)return reject("缺少对应的市场配置，请核对市场 ID 和币种后再比较");
+  var market="",currency="";
   for(var i=0;i<all.length;i++){
-    var row=all[i]||{};
-    if(row.marketConflict===true)return reject("旧矩阵的市场配置存在冲突，请核对币种后重新导入");
-    if(marketKey(row.market)!==market)return reject("仅支持同一市场的竞品，请按市场拆分后导入");
+    if(all[i]&&all[i].marketConflict===true)return reject("旧矩阵的市场配置存在冲突，请核对币种后重新导入");
+    var row=marketReference(all[i]);
+    if(row.error)return reject(row.error);
+    if(!i)market=row.market;
+    if(row.market!==market)return reject("仅支持同一市场的竞品，请按市场拆分后导入");
     if(market){
       var error=marketCurrencyError(row,index);if(error)return reject(error);
-      currency=expected
+      currency=currencyKey(index.byId.get(market).currency)
     }else{
       if(row.currency!=null&&typeof row.currency!=="string")return reject("币种必须为文本");
       var unit=currencyKey(row.currency);
@@ -1174,6 +1283,7 @@ function bannedPositions(lower,word){
   var term=word.toLowerCase(),positions=[];
   var adjacent=term.includes("%")?/[0-9.]/:/^[a-z0-9]+$/.test(term)?/[a-z0-9]/:null;
   for(var pos=lower.indexOf(term);pos!==-1;pos=lower.indexOf(term,pos+1)){
+    if(term.includes("%")&&/[a-z]/.test(lower.charAt(pos-1)))continue;
     if(adjacent&&(adjacent.test(lower.charAt(pos-1))||adjacent.test(lower.charAt(pos+term.length))))continue;
     positions.push(pos)
   }
@@ -1523,7 +1633,7 @@ function overviewView(x,markets,weights,now,days){
   var conclusion='<div class="notice">商品与竞品指标按当前来源独立计算；导入区不会混入演示区。</div>';
   return{metrics:metrics,chart:chart,compare:compare,summary:summary,conclusion:conclusion,productCount:ps.length,competitorCount:comps.length,goodProfitCount:good.length}
 }
-function renderOverview(){var x=b(),v=overviewView(x,state.markets,state.settings.weights,Date.now(),Number($("#overviewPeriod").value)||7);$("#metrics").innerHTML=v.metrics;$("#overviewChart").innerHTML=v.chart;$("#overviewCompare").innerHTML=v.compare;$("#overviewSummary").innerHTML=v.summary;$("#overviewConclusion").innerHTML=v.conclusion}
+function renderOverview(){var x=b(),v=overviewView(x,state.markets,state.settings.weights,Date.now(),Number($("#overviewPeriod").value)||7);$("#metrics").innerHTML=v.metrics;$("#overviewChart").innerHTML=v.chart;$("#overviewCompare").innerHTML=v.compare;$("#overviewSummary").innerHTML=v.summary;$("#overviewConclusion").innerHTML=v.conclusion;renderQuarantineNotice()}
 function renderProducts(){var x=b(),q=($("#productSearch").value||"").toLowerCase(),f=$("#productStatus").value,rows=x.products.filter(function(p){return(!q||(p.name+" "+p.id).toLowerCase().indexOf(q)>=0)&&(f==="all"||p.status===f)});$("#productCount").textContent="共 "+x.products.length+" 件 · 当前显示 "+rows.length+" 件";$("#productBody").innerHTML=rows.length?rows.map(function(p){var s=calc(p);return"<tr><td><b>"+esc(p.name)+"</b><br><span class=\"muted\">"+esc(p.id)+" · "+esc(p.tag)+"<br>"+esc(p.status==="inactive"&&p.sourceNeedId?"待上架":PRODUCT_STATUS[p.status])+(p.channel?" · "+esc(p.channel):"")+"</span></td><td>"+esc(s.market?s.market.name:"缺配置")+"</td><td>"+money(p.price,s.market&&s.market.currency)+" / "+fmt(p.purchasePrice)+"</td><td>"+fmt(p.weightKg)+" kg</td><td "+(s.profit.ok&&s.profit.negativeGrossMargin?"style=\"color:var(--red);font-weight:bold\"":"")+">"+(s.profit.ok?money(s.profit.netProfit,s.profit.currency):esc(s.profit.message))+"</td><td>"+(s.rule.insufficient?'<span class="v3-pending">数据不足，暂不评级</span><br><span class="muted">待补：'+esc(s.rule.pendingItems.join("、"))+"</span>":esc(s.rule.score+" / 90 · "+s.rule.grade))+"</td><td>"+(s.weighted.ok?s.weighted.score+" / "+s.weighted.grade:"—")+"</td><td>"+esc(source())+"</td><td><button class=\"rowbtn\" data-action=\"edit-product\" data-id=\""+esc(p.id)+"\">编辑</button><button class=\"rowbtn danger\" data-action=\"delete-product\" data-id=\""+esc(p.id)+"\">删除</button></td></tr>"}).join(""):"<tr><td colspan=\"9\">"+emptyStateHtml("商品")+"</td></tr>"}
 function renderMarkets(){$("#marketGrid").innerHTML=state.markets.map(function(m){return"<div class=\"card market\"><div class=\"title\"><h3>"+esc(m.name)+" <span class=\"currency\">"+esc(m.currency)+"</span></h3><button class=\"rowbtn\" data-action=\"edit-market\" data-id=\""+esc(m.id)+"\">编辑</button></div><div class=\"notice\">"+esc(m.rateText)+" · 生效 "+esc(m.effectiveDate)+"</div><dl><dt>佣金率</dt><dd>"+fmt(m.commissionRate*100)+"%</dd><dt>基础物流</dt><dd>"+fmt(m.baseShipping)+" "+esc(m.currency)+"</dd><dt>每kg费用</dt><dd>"+fmt(m.perKgFee)+" "+esc(m.currency)+"</dd><dt>价格区间</dt><dd>"+fmt(m.priceMin)+"–"+fmt(m.priceMax)+" "+esc(m.currency)+"</dd></dl></div>"}).join("")}
 function renderCompetitors(){var x=b(),q=($("#competitorSearch").value||"").toLowerCase(),rows=x.competitors.filter(function(c){return!q||FIELDS.map(function(k){return c[k]}).join(" ").toLowerCase().indexOf(q)>=0});$("#competitorCount").textContent="共 "+x.competitors.length+" 条 · 当前显示 "+rows.length+" 条";$("#competitorBody").innerHTML=rows.length?rows.map(function(c){return"<tr><td>"+esc(c.market)+"<br>"+esc(c.store)+"</td><td><b>"+esc(c.productId)+"</b><br>"+esc(c.title)+"</td><td>"+fmt(c.price)+"</td><td>"+fmt(c.sales)+"</td><td>"+fmt(c.rating)+" / "+fmt(c.ratingCount)+"</td><td>"+fmt(c.weightKg)+" kg</td><td>"+esc(c.source)+"<br>"+esc(c.captureTime)+"</td><td><button class=\"rowbtn\" data-action=\"edit-comp\" data-key=\""+esc(compKey(c))+"\">编辑</button><button class=\"rowbtn danger\" data-action=\"delete-comp\" data-key=\""+esc(compKey(c))+"\">删除</button></td></tr>"}).join(""):"<tr><td colspan=\"8\">"+emptyStateHtml("竞品")+"</td></tr>"}
@@ -1545,11 +1655,29 @@ function renderReports(){var ps=reportProducts();$("#reportCount").textContent="
 function renderAll(){
   syncStatus();renderOverview();renderProducts();renderMarkets();renderCompetitors();renderScoring();renderTrends();renderReports();
   if(tools){renderPenetrate();renderMatrix()}
-  if(session.marketIssues&&session.marketIssues.length){
-    var msg="以下市场配置或竞品未载入："+session.marketIssues.map(function(x){return x.name+"（"+x.reason+"）"}).join("；");
-    var action=session.quarantineRaw?' <button class="btn small" id="downloadQuarantine">下载隔离前存档</button>':"";
-    toast(msg);$("#overviewConclusion").insertAdjacentHTML("afterbegin",'<div class="notice warn">'+esc(msg)+action+'</div>');
-    if(action)$("#downloadQuarantine").onclick=function(){download("crossborder-radar-before-quarantine-"+day()+".json",session.quarantineRaw,"application/json;charset=utf-8")}
+  if(session.marketIssues&&session.marketIssues.length)toast("存档中有未载入的记录，请在数据大屏查看详情")
+}
+function renderQuarantineNotice(){
+  var issues=session.marketIssues||[],msg="",action="";
+  if(issues.length)msg="以下市场配置或业务记录未载入："+issues.map(function(x){return x.name+"（"+x.reason+"）"}).join("；");
+  if(session.quarantineRaw){
+    msg+=(msg?"。":"")+"隔离时间 "+new Date(session.quarantineTime).toLocaleString("zh-CN");
+    action=' <button class="btn small" id="downloadQuarantine">下载隔离前存档</button>';
+    if(!session.storage.memoryOnly)action+=' <button class="btn small" id="clearQuarantine">清除隔离前存档</button>'
+  }
+  if(!msg)return;
+  $("#overviewConclusion").insertAdjacentHTML("afterbegin",'<div class="notice warn">'+esc(msg)+action+'</div>');
+  if(!action)return;
+  $("#downloadQuarantine").onclick=function(){download("crossborder-radar-before-quarantine-"+day(session.quarantineTime)+".json",session.quarantineRaw,"application/json;charset=utf-8")};
+  if(!session.storage.memoryOnly)$("#clearQuarantine").onclick=function(){
+    if(!root.confirm("请先下载并确认已处理隔离记录。确定清除这份隔离前存档？清除后无法撤销。"))return;
+    var info=readQuarantine(session.storage,KEY);
+    if(!info||info.time!==session.quarantineTime||info.raw!==session.quarantineRaw){toast("隔离前存档已变化，请刷新后核对");return}
+    try{
+      session.storage.removeItem(info.key);
+      session.storage.removeItem(KEY+"-quarantine")
+    }catch(e){toast("清除隔离前存档失败，请检查本地存储");return}
+    session.quarantineRaw=null;session.quarantineTime=null;renderOverview();toast("已清除隔离前存档")
   }
 }
 function openModal(title,html,fn,focus){returnFocus=document.activeElement;$("#modalTitle").textContent=title;$("#modalBody").innerHTML=html;handler=fn;$("#modalBg").classList.add("open");setTimeout(function(){var e=$(focus||"#modalBody input");if(e)e.focus()},0)}
@@ -1680,10 +1808,10 @@ $("#stateFile").onchange=function(){
   if(limitMsg){toast(limitMsg);return}
   var rr=new FileReader();
   rr.onload=function(){
-    var result=restoreState(String(rr.result),state,session.storage,Date.now());
+    var result=restoreState(String(rr.result),state,session.storage,Date.now(),tools);
     if(!result.ok){toast(result.message);return}
     if(state.activeSource!==result.state.activeSource)pnSelected=null;
-    state=session.state=result.state;session.marketIssues=[];session.quarantineRaw=null;
+    state=session.state=result.state;session.marketIssues=[];
     $("#scoreProduct").value="";$("#trendProduct").value="";
     renderAll();toast("状态已恢复，可下载恢复前备份")
   };
@@ -1801,10 +1929,10 @@ function migrateToolsObject(t,context){
   d.penetrate=migrateLegacyPenetrate(t.penetrate,context);
   // 先保留整批供 scoreMatrix 校验，只有编辑区和计分结果截取前五行。
   if(record(t.matrix)&&Array.isArray(t.matrix.rows))d.matrix.rows=t.matrix.rows.filter(record).map(function(r){
-    var row={name:String(r.name||"").slice(0,60),market:marketKey(r.market),
+    var ref=marketReference(r),row={name:String(r.name||"").slice(0,60),market:ref.market||"",
       price:r.price==null?"":r.price,sales:r.sales==null?"":r.sales,rating:r.rating==null?"":r.rating,ratingCount:r.ratingCount==null?"":r.ratingCount,weightKg:r.weightKg==null?"":r.weightKg};
-    if(Object.hasOwn(r,"currency"))row.currency=typeof r.currency==="string"?currencyKey(r.currency):null;
-    if(r.marketConflict===true)row.marketConflict=true;
+    if(Object.hasOwn(ref,"currency"))row.currency=typeof ref.currency==="string"?ref.currency:null;
+    if(r.marketConflict===true||ref.error)row.marketConflict=true;
     return row
   });
   if(record(t.title)){d.title.platform=t.title.platform==="wechat"?"wechat":"xiaohongshu";d.title.text=String(t.title.text||"").slice(0,200)}
@@ -1816,7 +1944,13 @@ function migrateToolsObject(t,context){
 }
 function loadTools(){
   var t=null;
-  try{var raw=session.storage.getItem(TOOLS_KEY);if(raw)t=JSON.parse(raw)}catch(e){t=null}
+  try{var raw=session.storage.getItem(TOOLS_KEY);if(raw)t=parseUniqueJson(raw)}
+  catch(e){
+    // 自动保存工具前先保留无法解析的原文，禁止把有歧义的矩阵当作有效数据。
+    t={matrix:{rows:[{marketConflict:true}]}};
+    try{if(raw)session.storage.setItem(TOOLS_KEY+"-broken-"+Date.now(),raw)}
+    catch(err){session.storage=memoryStorage();session.memory=true}
+  }
   return migrateToolsObject(t,{sourceId:state.activeSource,products:b().products})
 }
 function saveTools(){try{session.storage.setItem(TOOLS_KEY,JSON.stringify(tools))}catch(e){}}
