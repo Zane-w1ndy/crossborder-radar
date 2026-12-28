@@ -18,6 +18,59 @@ function finite(x){return typeof x==="number"&&Number.isFinite(x)} function pres
 function record(x){return x!==null&&typeof x==="object"&&!Array.isArray(x)}
 function r2(x){var n=Number(x);if(!Number.isFinite(n)||Math.abs(n)>1e14)return n;return Math.round((n+Number.EPSILON)*100)/100}
 var MAX_SAFE_PRICE=1e12;
+// A24/A25/A26：严格业务数字与计数解析。只接受十进制写法（可带小数和科学计数法），拒绝 0x/0b/0o 进制前缀、NaN/Infinity 文本与下溢为 0 的非零数。返回 number 或 null。
+var DECIMAL_TEXT=/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/;
+function parseDecimalNumber(raw){
+  if(typeof raw==="number")return Number.isFinite(raw)?(raw===0?0:raw):null;
+  if(typeof raw!=="string")return null;
+  var text=raw.trim();
+  if(!DECIMAL_TEXT.test(text))return null;
+  var n=Number(text);
+  if(!Number.isFinite(n))return null;
+  if(n===0&&/[1-9]/.test(text))return null;
+  return n===0?0:n
+}
+// 计数解析三态：undefined=缺失（null/undefined/空白文本）；null=非法（小数、负数、进制前缀、下溢、超出安全整数）；number=合法非负安全整数。
+// 文本按十进制精确判定：9007199254740993 超界拒绝，1e-500 下溢拒绝，显式 0（含 0.0、0e-500）合法。
+function parseCountValue(raw){
+  if(raw==null)return undefined;
+  if(typeof raw==="number")return Number.isSafeInteger(raw)&&raw>=0?raw:null;
+  if(typeof raw!=="string")return null;
+  var text=raw.trim();
+  if(text==="")return undefined;
+  var m=/^([+-]?)(?:(\d+)(?:\.(\d*))?|\.(\d+))(?:[eE]([+-]?\d+))?$/.exec(text);
+  if(!m||m[1]==="-")return null;
+  var intPart=m[2]||"",frac=m[3]!=null?m[3]:(m[4]||""),digits=(intPart+frac).replace(/^0+/,"");
+  if(digits==="")return 0;
+  if(digits.length>30||(m[5]&&m[5].length>4))return null;
+  var exp=m[5]?parseInt(m[5],10):0,shift=exp-frac.length;
+  if(shift>=0){
+    if(digits.length+shift>16)return null;
+    var big=BigInt(digits)*10n**BigInt(shift);
+    return big>9007199254740991n?null:Number(big)
+  }
+  var cut=-shift;
+  if(cut>=digits.length||/[1-9]/.test(digits.slice(digits.length-cut)))return null;
+  var trimmed=digits.slice(0,digits.length-cut).replace(/^0+/,"");
+  if(!trimmed)return 0;
+  return trimmed.length>16||Number(trimmed)>9007199254740991?null:Number(trimmed)
+}
+// A21：同一 JSON 行内多个字段名归一后指向同一规范字段时返回冲突说明（显示两个字段名）。
+function aliasFieldConflicts(keys){
+  var hits={};
+  (keys||[]).forEach(function(key){
+    var k=String(key).trim().toLowerCase();
+    Object.keys(ALIASES).forEach(function(field){
+      if(ALIASES[field].some(function(a){return a.toLowerCase()===k}))(hits[field]=hits[field]||[]).push(String(key))
+    })
+  });
+  var fields=Object.keys(ALIASES);
+  for(var i=0;i<fields.length;i++){
+    var list=hits[fields[i]];
+    if(list&&list.length>1)return "字段重复："+list.map(function(x){return "「"+x+"」"}).join("与")+"都对应字段 "+fields[i]+"，请只保留一个"
+  }
+  return ""
+}
 // 各输入按十进制对齐到同一单位，支持科学计数法。只在返回业务结果时转回 Number。
 function decimalUnits(values){
   var parts=values.map(function(n){
@@ -196,11 +249,18 @@ function validateProductValues(state,v,src){
   var index=marketIndex(state.markets);
   if(index.message||!index.byId.has(marketKey(v.marketId)))return fail("pm",index.message||"请选择有效的市场");
   var nums=[["price","pp",0,true],["purchasePrice","pb",0,false],["weightKg","pk",0,false],["sales30","ps",0,false],["rating","pr",0,false,5],["ratingCount","pc",0,false],["demandScore","pd",0,false,100],["competitorCount","px",0,false]];
+  // A27：销量、评分数、竞品数只接受非负安全整数（与备份恢复共用同一口径）；其余业务数字拒绝 0x 等进制前缀（A24）
+  var countFields={sales30:"销量",ratingCount:"评分数",competitorCount:"竞品数"};
   for(var i=0;i<nums.length;i++){
     var k=nums[i][0],field=nums[i][1],val=v[k];
     if(val==null||String(val).trim()==="")continue;
-    if(!present(val))return fail(field,"商品数值字段必须是有效数字");
-    var n=Number(val),min=nums[i][2],max=nums[i][4];
+    if(Object.hasOwn(countFields,k)){
+      var cnt=parseCountValue(val);
+      if(cnt===undefined||cnt===null)return fail(field,countFields[k]+"必须是非负整数（0 到 9007199254740991）");
+      continue
+    }
+    var n=parseDecimalNumber(val),min=nums[i][2],max=nums[i][4];
+    if(n===null)return fail(field,"商品数值字段必须是有效数字");
     if(n<min||(max!=null&&n>max)||(nums[i][3]&&n<=0))return fail(field,"商品数值超出有效范围："+k);
   }
   if(v.riskLevel!=null&&v.riskLevel!==""&&["low","medium","high"].indexOf(v.riskLevel)<0)return fail("risk","风险等级无效，请选择低/中/高或留空待补");
@@ -219,7 +279,7 @@ function saveProductRecord(state,values,old,src){
   if(idx>=0)list[idx]=saved;else list.unshift(saved);
   return{ok:true,product:saved,index:idx<0?0:idx}
 }
-function normComp(x,src){x=x||{};var o={};FIELDS.forEach(function(k){o[k]=x[k]==null?"":x[k]});o.market=marketKey(o.market).slice(0,40);if(Object.hasOwn(x,"currency"))o.currency=currencyKey(x.currency);o.store=String(o.store).slice(0,100);o.productId=String(o.productId).slice(0,80);o.title=String(o.title).slice(0,200);o.source=String(o.source).slice(0,200);o.captureTime=String(o.captureTime).slice(0,40);o.notes=String(o.notes).slice(0,500);["price","sales","rating","ratingCount","weightKg"].forEach(function(k){o[k]=present(o[k])?Number(o[k]):null});return o}
+function normComp(x,src){x=x||{};var o={};FIELDS.forEach(function(k){o[k]=x[k]==null?"":x[k]});o.market=marketKey(o.market).slice(0,40);if(Object.hasOwn(x,"currency"))o.currency=currencyKey(x.currency);o.store=String(o.store).slice(0,100);o.productId=String(o.productId).trim().slice(0,80);o.title=String(o.title).slice(0,200);o.source=String(o.source).slice(0,200);o.captureTime=String(o.captureTime).slice(0,40);o.notes=String(o.notes).slice(0,500);["price","sales","rating","ratingCount","weightKg"].forEach(function(k){if(k==="sales"||k==="ratingCount"){var n=parseCountValue(o[k]);o[k]=n===undefined||n===null?null:n}else o[k]=parseDecimalNumber(o[k])});return o}
 function normalizeMarkets(list){
   var markets=[],dropped=[],index=marketIndex(list);
   (Array.isArray(list)?list:[]).forEach(function(m,i){
@@ -274,7 +334,7 @@ function migrateState(x){return migrateStateWithReport(x).state}
 // 读取旧存档允许迁移，用户主动恢复文件时另行严格校验。
 function memoryStorage(){
   var data=new Map();
-  return{getItem:function(k){return data.has(k)?data.get(k):null},setItem:function(k,v){data.set(k,v)}}
+  return{memoryOnly:true,getItem:function(k){return data.has(k)?data.get(k):null},setItem:function(k,v){data.set(k,v)}}
 }
 // 旧矩阵可能已把日元价格标成美元。保留原行并标记隔离，重建同名市场也不能解除。
 function quarantineMatrix(storage,key,conflicts){
@@ -369,7 +429,9 @@ function validateBackup(s){
       check([p.sourceNeedId,p.fromNeed].every(function(v){return v==null||typeof v==="string"}),"需求来源");
       check((p.riskLevel===null||["low","medium","high"].includes(p.riskLevel))&&typeof p.status==="string"&&Object.hasOwn(PRODUCT_STATUS,p.status),"商品状态或风险等级");
       ["price","purchasePrice","weightKg","sales30","rating","ratingCount","demandScore","competitorCount"].forEach(function(k){
-        check(p[k]===null||number(p[k],k==="rating"?5:k==="demandScore"?100:null),k)
+        // A27：恢复与保存共用计数校验——销量、评分数、竞品数必须是非负安全整数，其余仍为有限非负数
+        var isCount=k==="sales30"||k==="ratingCount"||k==="competitorCount";
+        check(p[k]===null||(isCount?parseCountValue(p[k])!=null:number(p[k],k==="rating"?5:k==="demandScore"?100:null)),k)
       });
       check(p.price===null||p.price>0,"售价")
     });
@@ -537,7 +599,10 @@ function parseCsv(text){
   else if(touched||cell!==""||row.length){emit()}
   return{rows:rows,lineNumbers:lineNumbers,errors:errors,expectedColumns:expected||0}
 }
-function compKey(c){c=c||{};return JSON.stringify([marketKey(c.market),String(c.productId==null?"":c.productId),String(c.captureTime==null?"":c.captureTime)])}
+// A22/A28：去重键含店铺（跨店同商品同日不互相覆盖，同店更新不变）；商品编号与店铺首尾去空格，保留内部空格与前导零。
+function compKey(c){c=c||{};return JSON.stringify([marketKey(c.market),String(c.store==null?"":c.store).trim(),String(c.productId==null?"":c.productId).trim(),String(c.captureTime==null?"":c.captureTime)])}
+// 旧版不 trim 的键：用于识别历史遗留的带首尾空格旧记录，导入时先提示冲突而不静默覆盖。
+function compLegacySpaceKey(c){c=c||{};return JSON.stringify([marketKey(c.market),String(c.store==null?"":c.store),String(c.productId==null?"":c.productId),String(c.captureTime==null?"":c.captureTime)])}
 function legacyCompKey(c){c=c||{};return[String(c.market),String(c.productId),String(c.captureTime)].join("|")}
 function headerMap(headers){
   var map={},errors=[],names=headers.map(function(h){return h.trim().toLowerCase()});
@@ -556,18 +621,75 @@ function headerMap(headers){
 function competitorErrors(x){
   var lengths={market:40,store:100,productId:80,title:200,source:200,captureTime:40,notes:500},bad=[];
   Object.keys(lengths).forEach(function(k){
-    if(x[k]!=null&&String(x[k]).length>lengths[k])bad.push(k+"超过"+lengths[k]+"字")
+    // A28：商品编号首尾去空格后再判长度，内部空格与前导零保留
+    if(x[k]!=null&&(k==="productId"?String(x[k]).trim():String(x[k])).length>lengths[k])bad.push(k+"超过"+lengths[k]+"字")
   });
   ["market","store","productId","title","source"].forEach(function(k){
     if(x[k]==null||!String(x[k]).trim())bad.push(ALIASES[k][ALIASES[k].length-1])
   });
   if(typeof x.captureTime!=="string"||!/^\d{4}-\d{2}-\d{2}$/.test(x.captureTime)||dateOnly(x.captureTime)!==x.captureTime)bad.push("采集时间（须为真实有效的 YYYY-MM-DD 日期）");
-  if(!present(x.price)||x.price<0)bad.push("价格");
-  if(!present(x.sales)||x.sales<0||!Number.isInteger(Number(x.sales)))bad.push("销量");
-  if(!present(x.rating)||x.rating<0||x.rating>5)bad.push("评分");
-  if(!present(x.ratingCount)||x.ratingCount<0||!Number.isInteger(Number(x.ratingCount)))bad.push("评分数");
-  if(!present(x.weightKg)||x.weightKg<=0||x.weightKg>500)bad.push("重量kg");
+  // A24/A25/A26：业务数字与计数统一走严格十进制解析，拒绝 0x 进制前缀、小数计数、下溢与超出安全整数的计数
+  var price=parseDecimalNumber(x.price),rating=parseDecimalNumber(x.rating),weight=parseDecimalNumber(x.weightKg);
+  var sales=parseCountValue(x.sales),ratingCount=parseCountValue(x.ratingCount);
+  if(price===null||price<0)bad.push("价格");
+  if(sales===undefined||sales===null)bad.push("销量");
+  if(rating===null||rating<0||rating>5)bad.push("评分");
+  if(ratingCount===undefined||ratingCount===null)bad.push("评分数");
+  if(weight===null||weight<=0||weight>500)bad.push("重量kg");
   return bad
+}
+// A26 复验：JSON.parse 会先把裸数字转成双精度浮点，1e-500 下溢成 0、1.00000000000000001 舍入成 1，
+// 事后再校验已无法分辨原值。这里在转浮点前保留业务数值字段（price/sales/rating/ratingCount/weightKg 及别名）的原始数字文本，
+// 交给 parseDecimalNumber / parseCountValue 按十进制原文严格校验；其它数字仍保持 number。
+// 优先使用 JSON.parse reviver 的第三参 context.source（MDN：json-parse-with-source）；离线旧浏览器没有该参数时，
+// 回退到下方纯本地的词法扫描改写（不引入外链，逐字保留字符串与其它数字）。
+var COMP_JSON_NUMBER_KEYS=(function(){
+  var map={};
+  ["price","sales","rating","ratingCount","weightKg"].forEach(function(field){
+    ALIASES[field].forEach(function(alias){map[String(alias).trim().toLowerCase()]=true})
+  });
+  return map
+})();
+function compJsonNumberKey(key){return typeof key==="string"&&COMP_JSON_NUMBER_KEYS[key.trim().toLowerCase()]===true}
+function parseCompetitorJson(text){
+  var missingSource=false;
+  var parsed=JSON.parse(text,function(key,value,context){
+    if(typeof value!=="number")return value;
+    if(context&&typeof context==="object"&&typeof context.source==="string"){
+      return compJsonNumberKey(key)?context.source:value
+    }
+    missingSource=true;
+    return value
+  });
+  return missingSource?JSON.parse(rewriteCompetitorJsonNumbers(text)):parsed
+}
+// 旧引擎回退（只在 JSON.parse 已确认语法合法后运行）：字符串原样复制；作为对象值、且键名属于业务数值字段的裸数字 token
+// 改写成同文本的 JSON 字符串（如 1e-500 → "1e-500"），其余字符逐个保留。
+function rewriteCompetitorJsonNumbers(text){
+  var out="",i=0,n=text.length,pendingKey=null;
+  while(i<n){
+    var ch=text.charAt(i);
+    if(ch==="\""){
+      var start=i;i++;
+      while(i<n){var c=text.charAt(i);if(c==="\\"){i+=2;continue}i++;if(c==="\"")break}
+      var raw=text.slice(start,i),k=i;
+      while(k<n&&/\s/.test(text.charAt(k)))k++;
+      if(k<n&&text.charAt(k)===":"){
+        try{pendingKey=JSON.parse(raw)}catch(e){pendingKey=null}
+        out+=raw+text.slice(i,k+1);i=k+1;continue
+      }
+      pendingKey=null;out+=raw;continue
+    }
+    if(ch==="-"||(ch>="0"&&ch<="9")){
+      var j=i;while(j<n&&/[0-9eE+\-.]/.test(text.charAt(j)))j++;
+      var token=text.slice(i,j);
+      out+=pendingKey!==null&&compJsonNumberKey(pendingKey)?"\""+token+"\"":token;
+      i=j;pendingKey=null;continue
+    }
+    if(ch!==" "&&ch!=="\t"&&ch!=="\r"&&ch!=="\n")pendingKey=null;
+    out+=ch;i++
+  }
+  return out
 }
 function parseCompetitorImport(text,format,forMatrix,markets){
   var entries=[],errors=[],valid=[],index=marketIndex(markets),marketConflict=false;
@@ -588,7 +710,7 @@ function parseCompetitorImport(text,format,forMatrix,markets){
   }
   try{
     if(format==="json"){
-      var j=JSON.parse(text),arr=Array.isArray(j)?j:j&&Array.isArray(j.competitors)?j.competitors:[];
+      var j=parseCompetitorJson(text),arr=Array.isArray(j)?j:j&&Array.isArray(j.competitors)?j.competitors:[];
       if(record(j)){
         if(Object.hasOwn(j,"markets")){
           if(!Array.isArray(j.markets)||j.markets.some(function(m){return !record(m)||typeof m.id!=="string"||!marketKey(m.id)||typeof m.currency!=="string"||!currencyKey(m.currency)}))
@@ -625,8 +747,19 @@ function parseCompetitorImport(text,format,forMatrix,markets){
       if(ids.length>1||units.length>1){
         marketConflict=true;errors.push(prefix+(ids.length>1?"市场":"币种")+"字段重复，请只保留一个");return
       }
+      // A21：所有已知业务别名归一后检测冲突（如 price 与「价格」同时出现），拒绝该行并显示两个字段名
+      var aliasError=aliasFieldConflicts(keys);
+      if(aliasError){errors.push(prefix+aliasError);return}
       if(ids.length)x.market=x[ids[0]];
-      if(units.length)x.currency=x[units[0]]
+      if(units.length)x.currency=x[units[0]];
+      // 单一别名键归一化到规范字段（如只有「价格」时按 price 读取），不改变字段值
+      keys.forEach(function(key){
+        var k=String(key).trim().toLowerCase();
+        Object.keys(ALIASES).forEach(function(field){
+          if(field==="market"||field==="currency")return;
+          if(ALIASES[field].some(function(a){return a.toLowerCase()===k})&&x[field]==null)x[field]=x[key]
+        })
+      })
     }
     if(FIELDS.some(function(k){return x[k]!=null&&typeof x[k]!=="string"&&!finite(x[k])})){
       errors.push(prefix+"字段必须是文本或数字");return
@@ -644,14 +777,45 @@ function parseCompetitorImport(text,format,forMatrix,markets){
   // 竞品库逐行导入。矩阵中的市场或币种冲突必须整批拒绝，包括第五条以后的记录。
   return{rows:forMatrix&&marketConflict?[]:valid,errors:errors}
 }
+// A22/A23/A28：返回新增/覆盖/冲突/跳过统计。跨店同商品同日各自保留；同店同键才覆盖；旧版带首尾空格的旧键记录先提示冲突、不自动覆盖。
 function importCompetitors(state,text,format){
   var result=parseCompetitorImport(text,format,false,state.markets);
+  result.added=0;result.updated=0;result.conflicts=0;result.skipped=result.errors.length;result.merged=0;result.legacyConflicts=[];
   if(result.rows.length){
-    var bucket=state.sources.imported;
-    bucket.competitors=mergeCompetitors(bucket.competitors,result.rows);
-    state.activeSource="imported"
+    var bucket=state.sources.imported,existing=bucket.competitors||[],map=new Map(),legacy={};
+    existing.forEach(function(x){var k=compKey(x);map.set(k,x);if(Object.hasOwn(x,"productId")&&compLegacySpaceKey(x)!==k)legacy[k]=x});
+    var incoming=[];
+    result.rows.forEach(function(row,idx){
+      var key=compKey(row),old=legacy[key];
+      if(old&&String(old.productId)!==String(row.productId)){
+        result.conflicts++;
+        var note="商品编号冲突：第 "+(idx+1)+" 条待导入记录「"+String(row.productId)+"」与已有旧记录「"+String(old.productId)+"」仅首尾空格不同，旧记录未覆盖；请先在竞品列表确认或删除旧记录后再导入";
+        result.legacyConflicts.push(note);result.errors.push(note);return
+      }
+      if(map.has(key))result.updated++;else result.added++;
+      map.set(key,row);incoming.push(row)
+    });
+    result.merged=incoming.length;
+    if(incoming.length){
+      bucket.competitors=Array.from(map.values());
+      state.activeSource="imported"
+    }
   }
   return result
+}
+// A30：导入/恢复前按文件体积上限拦截，超限不读取也不改动当前数据；错误首屏仅显示前 20 条，完整明细折叠查看。
+var MAX_IMPORT_BYTES=5*1024*1024,ERROR_FIRST_SCREEN=20;
+function fileSizeError(file,label){
+  if(!file||typeof file.size!=="number")return "";
+  if(file.size>MAX_IMPORT_BYTES)return (label||"文件")+"过大（"+(file.size/1048576).toFixed(2)+" MB），已超过上限 "+(MAX_IMPORT_BYTES/1048576)+" MB，未读取也未改动当前数据；请拆分后分批导入";
+  return ""
+}
+function errorDetailsHtml(errors,limit){
+  errors=errors||[];limit=limit==null?ERROR_FIRST_SCREEN:limit;
+  if(!errors.length)return "";
+  var html='<div class="notice warn">'+errors.slice(0,limit).map(function(e){return "<div>· "+esc(e)+"</div>"}).join("");
+  if(errors.length>limit)html+='<details><summary>查看全部 '+errors.length+' 条完整明细（首屏仅显示前 '+limit+' 条）</summary><pre style="white-space:pre-wrap;max-height:240px;overflow:auto;margin:6px 0 0">'+esc(errors.join("\n"))+'</pre></details>';
+  return html+'</div>'
 }
 function mergeCompetitors(a,b){var map=new Map();(a||[]).forEach(function(x){map.set(compKey(x),x)});(b||[]).forEach(function(x){map.set(compKey(x),x)});return Array.from(map.values())}
 function dateRange(days,end){var e=new Date(end==null?Date.now():end),out=[];for(var i=days-1;i>=0;i--){var d=new Date(e);d.setDate(e.getDate()-i);out.push(d.toISOString().slice(0,10))}return out}
@@ -1284,31 +1448,46 @@ Object.assign(root.__ecCore,{normMarket:normMarket,normProduct:normProduct,valid
   switchPenetrateContext:switchPenetrateContext,buildScopedSelectionReport:buildScopedSelectionReport,
   computeFloorPrice:computeFloorPrice,MAX_SAFE_PRICE:MAX_SAFE_PRICE,
   migrateLegacyPenetrate:migrateLegacyPenetrate,migrateToolsObject:migrateToolsObject});
+Object.assign(root.__ecCore,{parseDecimalNumber:parseDecimalNumber,parseCountValue:parseCountValue,aliasFieldConflicts:aliasFieldConflicts,compLegacySpaceKey:compLegacySpaceKey,fileSizeError:fileSizeError,errorDetailsHtml:errorDetailsHtml,MAX_IMPORT_BYTES:MAX_IMPORT_BYTES,savedToast:savedToast,syncMemoryWarn:syncMemoryWarn});
 if(typeof document==="undefined")return;
 document.head.insertAdjacentHTML("beforeend","<style>.price-means{display:flex;flex-wrap:wrap;gap:4px 12px;font-size:15px}.price-means span{white-space:nowrap}.v3-radar{display:grid;grid-template-columns:1fr 1fr;gap:14px}.v3-radar svg{width:100%;height:240px}.v3-small{color:var(--muted);font-size:12px}.v3-score{font-size:28px;font-weight:800}.v3-item{display:grid;grid-template-columns:140px 45px 1fr;gap:8px;padding:8px 0;border-bottom:1px solid #eef2f7;font-size:12px}.v3-item:last-child{border:0}.v3-pending{color:var(--orange)}@media(max-width:780px){.v3-radar{grid-template-columns:1fr}}<\/style>");
-document.body.innerHTML="<div class=\"app\"><aside class=\"side\" id=\"side\"><div class=\"brand\"><span class=\"mark\">雷</span><div><b>跨境雷达 · CommerceOS</b><small>离线经营决策工作台</small></div></div><nav class=\"nav\" id=\"nav\"><button class=\"active\" data-view=\"overview\">⌂ 数据大屏</button><button data-view=\"products\">▣ 商品与利润</button><button data-view=\"markets\">◎ 市场配置</button><button data-view=\"competitors\">≋ 竞品数据</button><button data-view=\"scoring\">◈ 双评分</button><button data-view=\"trends\">⌁ 趋势与雷达</button><button data-view=\"reports\">⇩ 报告与备份</button></nav><div class=\"side-foot\"><span class=\"badge\">● 数据模式 · v3</span><br><span id=\"sideSource\">来源：演示数据</span><br><span id=\"sideUpdated\">更新时间：尚未保存</span></div></aside><main class=\"main\"><header class=\"top\"><div><button class=\"hamb\" id=\"hamb\" aria-label=\"打开导航\">☰</button><span class=\"crumb\"><b id=\"pageTitle\">数据大屏</b> / CommerceOS</span></div><div id=\"status\" class=\"source-status\" role=\"status\"></div></header><div class=\"wrap\"><section class=\"view active\" id=\"view-overview\"><div class=\"head\"><div><h1>数据大屏</h1><p>所有指标按当前来源和本地记录实时计算。</p></div><div class=\"actions\"><select id=\"sourceSelect\" class=\"select\" aria-label=\"数据来源\"><option value=\"demo\">演示数据</option><option value=\"imported\">已导入</option></select><button class=\"btn primary\" data-go=\"products\">编辑商品</button></div></div><div class=\"grid metrics\" id=\"metrics\"></div><div class=\"grid two\"><div class=\"card box\"><div class=\"title\"><h2>每日快照趋势</h2><select class=\"select\" id=\"overviewPeriod\"><option value=\"7\">近 7 天</option><option value=\"14\">近 14 天</option><option value=\"30\">近 30 天</option></select></div><div class=\"chart\" id=\"overviewChart\"></div><div id=\"overviewCompare\"></div></div><div class=\"card box\"><div class=\"title\"><h2>当前数据摘要</h2><span class=\"pill\">真实计算</span></div><div id=\"overviewSummary\"></div></div></div><div class=\"card box\" style=\"margin-top:15px\"><h2>来源说明</h2><div id=\"overviewConclusion\"></div></div></section><section class=\"view\" id=\"view-products\"><div class=\"head\"><div><h1>商品与利润</h1><p>商品编辑后实时重算利润与评分。</p></div><button class=\"btn primary\" id=\"addProduct\">＋ 新增商品</button></div><div class=\"card box\"><div class=\"toolbar\"><input class=\"search\" id=\"productSearch\" placeholder=\"搜索商品名称 / ID\"><select class=\"select\" id=\"productStatus\"><option value=\"all\">全部状态</option><option value=\"active\">已启用</option><option value=\"draft\">待补数据</option><option value=\"inactive\">已下架</option><option value=\"warn\">待优化</option></select><span id=\"productCount\" class=\"muted\"></span></div><div class=\"tablewrap\"><table class=\"table\"><thead><tr><th>商品</th><th>市场</th><th>P / 采购价</th><th>重量</th><th>净利</th><th>规则分</th><th>加权分</th><th>来源</th><th>操作</th></tr></thead><tbody id=\"productBody\"></tbody></table></div></div></section><section class=\"view\" id=\"view-markets\"><div class=\"head\"><div><h1>市场配置</h1><p>8 个市场预设可编辑并持久化。</p></div><button class=\"btn primary\" id=\"addMarket\">＋ 添加市场</button></div><div class=\"notice\">利润公式 K = 采购价×有效汇率 + 物流基础费 + 重量×每kg费用。反向汇率先取倒数。缺市场配置禁止计算。</div><div class=\"grid market-grid\" id=\"marketGrid\" style=\"margin-top:15px\"></div></section><section class=\"view\" id=\"view-competitors\"><div class=\"head\"><div><h1>竞品数据</h1><p>文件导入自动切换到已导入区。手工录入保存在当前来源。</p></div><div class=\"actions\"><label class=\"file-label\">导入 CSV / JSON<input type=\"file\" id=\"competitorFile\" accept=\".csv,.json\"></label><button class=\"btn primary\" id=\"addCompetitor\">＋ 手工录入</button></div></div><div class=\"card box\"><div class=\"toolbar\"><input class=\"search\" id=\"competitorSearch\" placeholder=\"搜索竞品\"><span id=\"competitorCount\" class=\"muted\"></span></div><div id=\"importMsg\"></div><div class=\"tablewrap\"><table class=\"table\"><thead><tr><th>市场 / 店铺</th><th>ID / 标题</th><th>价格</th><th>销量</th><th>评分 / 评分数</th><th>重量</th><th>来源 / 时间</th><th>操作</th></tr></thead><tbody id=\"competitorBody\"></tbody></table></div></div></section><section class=\"view\" id=\"view-scoring\"><div class=\"head\"><div><h1>双评分引擎</h1><p>规则评分 8 项满分 90。缺维度时加权评分停算。</p></div><div class=\"actions\"><select class=\"select\" id=\"scoreProduct\"></select><select class=\"select\" id=\"scoreSource\"><option value=\"demo\">演示数据</option><option value=\"imported\">已导入</option></select></div></div><div id=\"scoringEmpty\"></div><div class=\"grid scoregrid\" id=\"scoringContent\"><div class=\"card box\"><div class=\"title\"><h2>规则评分明细</h2><span class=\"pill\" id=\"ruleGrade\"></span></div><div id=\"ruleItems\"></div><div class=\"formula\">≥80 强烈推荐 · ≥70 可以测款 · ≥60 谨慎考虑 · ＜60 直接放弃</div></div><div class=\"card box\"><div class=\"title\"><h2>加权评分</h2><span class=\"pill\" id=\"weightedGrade\"></span></div><div class=\"weights\"><label>需求 %<input id=\"weightDemand\" type=\"number\" min=\"0\" max=\"100\" step=\"any\" required></label><label>竞争 %<input id=\"weightCompetition\" type=\"number\" min=\"0\" max=\"100\" step=\"any\" required></label><label>物流 %<input id=\"weightLogistics\" type=\"number\" min=\"0\" max=\"100\" step=\"any\" required></label></div><button class=\"btn small primary\" id=\"applyWeights\" style=\"margin-top:10px\">应用权重</button><div id=\"weightedMessage\"></div><div id=\"dimensionRows\"></div><div class=\"formula\">需求=clamp(热度,0,100)。竞争=clamp(100−竞品数÷20×100,0,100)。物流=clamp(100−物流成本占售价×100,0,100)。S≥85，A≥70，B≥55，C＜55。</div></div></div></section><section class=\"view\" id=\"view-trends\"><div class=\"head\"><div><h1>趋势与雷达</h1><p>首次使用只有当天快照，缺日断线。任一期缺数据或前期为 0 时，环比显示 —。</p></div><div class=\"actions\"><select class=\"select\" id=\"trendProduct\"></select><select class=\"select\" id=\"trendPeriod\"><option value=\"7\">近 7 天</option><option value=\"14\">近 14 天</option><option value=\"30\">近 30 天</option></select><button class=\"btn primary\" id=\"recordSnapshot\">记录今日快照</button></div></div><div class=\"grid two\"><div class=\"card box\"><div class=\"title\"><h2>每日快照销量</h2><span id=\"trendDelta\" class=\"pill\">环比 —</span></div><div class=\"chart\" id=\"trendChart\"></div><div id=\"trendCompare\"></div></div><div class=\"card box\"><h2>加权三维雷达</h2><div id=\"radarPanel\" class=\"v3-radar\"></div></div></div></section><section class=\"view\" id=\"view-reports\"><div class=\"head\"><div><h1>报告与备份</h1><p>导出当前来源和筛选范围。</p></div><div class=\"actions\"><button class=\"btn primary\" id=\"exportCsv\">下载 CSV</button><button class=\"btn outline\" id=\"exportHtml\">下载 HTML 报告</button></div></div><div class=\"card box\"><div class=\"toolbar\"><input class=\"search\" id=\"reportSearch\" placeholder=\"筛选报告商品\"><span id=\"reportCount\" class=\"muted\"></span></div><div id=\"reportPreview\"></div></div><div class=\"card box\" style=\"margin-top:15px\"><h2>全部状态 JSON</h2><div class=\"actions\"><button class=\"btn ghost\" id=\"exportState\">导出全部状态 JSON</button><label class=\"file-label\">导入全部状态 JSON<input type=\"file\" id=\"stateFile\" accept=\".json\"></label><button class=\"btn ghost\" id=\"exportPrevious\" hidden>下载恢复前备份</button></div><p class=\"muted\">仅接受完整 v3 备份，恢复前自动保留上一份状态。内存模式下请在关闭页面前下载备份。XLSX 导出、实时授权采集和平台 API 留待后续版本。</p></div></section></div></main></div><div class=\"modal-bg\" id=\"modalBg\" role=\"dialog\" aria-modal=\"true\" aria-labelledby=\"modalTitle\"><div class=\"modal\"><h2 id=\"modalTitle\"></h2><div id=\"modalBody\"></div><div class=\"modalfoot\"><button class=\"btn ghost\" id=\"modalCancel\">取消</button><button class=\"btn primary\" id=\"modalConfirm\">保存</button></div></div></div><div id=\"toast\" class=\"toast\" role=\"status\" aria-live=\"polite\"></div>";
+document.body.innerHTML="<div class=\"app\"><aside class=\"side\" id=\"side\"><div class=\"brand\"><span class=\"mark\">雷</span><div><b>跨境雷达 · CommerceOS</b><small>离线经营决策工作台</small></div></div><nav class=\"nav\" id=\"nav\"><button class=\"active\" data-view=\"overview\">⌂ 数据大屏</button><button data-view=\"products\">▣ 商品与利润</button><button data-view=\"markets\">◎ 市场配置</button><button data-view=\"competitors\">≋ 竞品数据</button><button data-view=\"scoring\">◈ 双评分</button><button data-view=\"trends\">⌁ 趋势与雷达</button><button data-view=\"reports\">⇩ 报告与备份</button></nav><div class=\"side-foot\"><span class=\"badge\">● 数据模式 · v3</span><br><span id=\"sideSource\">来源：演示数据</span><br><span id=\"sideUpdated\">更新时间：尚未保存</span></div></aside><main class=\"main\"><header class=\"top\"><div><button class=\"hamb\" id=\"hamb\" aria-label=\"打开导航\">☰</button><span class=\"crumb\"><b id=\"pageTitle\">数据大屏</b> / CommerceOS</span></div><div id=\"status\" class=\"source-status\" role=\"status\"></div></header><div class=\"wrap\"><div id=\"memoryWarn\" class=\"notice warn\" role=\"alert\" hidden style=\"margin-bottom:14px\"></div><section class=\"view active\" id=\"view-overview\"><div class=\"head\"><div><h1>数据大屏</h1><p>所有指标按当前来源和本地记录实时计算。</p></div><div class=\"actions\"><select id=\"sourceSelect\" class=\"select\" aria-label=\"数据来源\"><option value=\"demo\">演示数据</option><option value=\"imported\">已导入</option></select><button class=\"btn primary\" data-go=\"products\">编辑商品</button></div></div><div class=\"grid metrics\" id=\"metrics\"></div><div class=\"grid two\"><div class=\"card box\"><div class=\"title\"><h2>每日快照趋势</h2><select class=\"select\" id=\"overviewPeriod\"><option value=\"7\">近 7 天</option><option value=\"14\">近 14 天</option><option value=\"30\">近 30 天</option></select></div><div class=\"chart\" id=\"overviewChart\"></div><div id=\"overviewCompare\"></div></div><div class=\"card box\"><div class=\"title\"><h2>当前数据摘要</h2><span class=\"pill\">真实计算</span></div><div id=\"overviewSummary\"></div></div></div><div class=\"card box\" style=\"margin-top:15px\"><h2>来源说明</h2><div id=\"overviewConclusion\"></div></div></section><section class=\"view\" id=\"view-products\"><div class=\"head\"><div><h1>商品与利润</h1><p>商品编辑后实时重算利润与评分。</p></div><button class=\"btn primary\" id=\"addProduct\">＋ 新增商品</button></div><div class=\"card box\"><div class=\"toolbar\"><input class=\"search\" id=\"productSearch\" placeholder=\"搜索商品名称 / ID\"><select class=\"select\" id=\"productStatus\"><option value=\"all\">全部状态</option><option value=\"active\">已启用</option><option value=\"draft\">待补数据</option><option value=\"inactive\">已下架</option><option value=\"warn\">待优化</option></select><span id=\"productCount\" class=\"muted\"></span></div><div class=\"tablewrap\"><table class=\"table\"><thead><tr><th>商品</th><th>市场</th><th>P / 采购价</th><th>重量</th><th>净利</th><th>规则分</th><th>加权分</th><th>来源</th><th>操作</th></tr></thead><tbody id=\"productBody\"></tbody></table></div></div></section><section class=\"view\" id=\"view-markets\"><div class=\"head\"><div><h1>市场配置</h1><p>8 个市场预设可编辑并持久化。</p></div><button class=\"btn primary\" id=\"addMarket\">＋ 添加市场</button></div><div class=\"notice\">利润公式 K = 采购价×有效汇率 + 物流基础费 + 重量×每kg费用。反向汇率先取倒数。缺市场配置禁止计算。</div><div class=\"grid market-grid\" id=\"marketGrid\" style=\"margin-top:15px\"></div></section><section class=\"view\" id=\"view-competitors\"><div class=\"head\"><div><h1>竞品数据</h1><p>文件导入自动切换到已导入区。手工录入保存在当前来源。</p></div><div class=\"actions\"><label class=\"file-label\">导入 CSV / JSON<input type=\"file\" id=\"competitorFile\" accept=\".csv,.json\"></label><button class=\"btn primary\" id=\"addCompetitor\">＋ 手工录入</button></div></div><div class=\"card box\"><div class=\"toolbar\"><input class=\"search\" id=\"competitorSearch\" placeholder=\"搜索竞品\"><span id=\"competitorCount\" class=\"muted\"></span></div><div id=\"importMsg\"></div><div class=\"tablewrap\"><table class=\"table\"><thead><tr><th>市场 / 店铺</th><th>ID / 标题</th><th>价格</th><th>销量</th><th>评分 / 评分数</th><th>重量</th><th>来源 / 时间</th><th>操作</th></tr></thead><tbody id=\"competitorBody\"></tbody></table></div></div></section><section class=\"view\" id=\"view-scoring\"><div class=\"head\"><div><h1>双评分引擎</h1><p>规则评分 8 项满分 90。缺维度时加权评分停算。</p></div><div class=\"actions\"><select class=\"select\" id=\"scoreProduct\"></select><select class=\"select\" id=\"scoreSource\"><option value=\"demo\">演示数据</option><option value=\"imported\">已导入</option></select></div></div><div id=\"scoringEmpty\"></div><div class=\"grid scoregrid\" id=\"scoringContent\"><div class=\"card box\"><div class=\"title\"><h2>规则评分明细</h2><span class=\"pill\" id=\"ruleGrade\"></span></div><div id=\"ruleItems\"></div><div class=\"formula\">≥80 强烈推荐 · ≥70 可以测款 · ≥60 谨慎考虑 · ＜60 直接放弃</div></div><div class=\"card box\"><div class=\"title\"><h2>加权评分</h2><span class=\"pill\" id=\"weightedGrade\"></span></div><div class=\"weights\"><label>需求 %<input id=\"weightDemand\" type=\"number\" min=\"0\" max=\"100\" step=\"any\" required></label><label>竞争 %<input id=\"weightCompetition\" type=\"number\" min=\"0\" max=\"100\" step=\"any\" required></label><label>物流 %<input id=\"weightLogistics\" type=\"number\" min=\"0\" max=\"100\" step=\"any\" required></label></div><button class=\"btn small primary\" id=\"applyWeights\" style=\"margin-top:10px\">应用权重</button><div id=\"weightedMessage\"></div><div id=\"dimensionRows\"></div><div class=\"formula\">需求=clamp(热度,0,100)。竞争=clamp(100−竞品数÷20×100,0,100)。物流=clamp(100−物流成本占售价×100,0,100)。S≥85，A≥70，B≥55，C＜55。</div></div></div></section><section class=\"view\" id=\"view-trends\"><div class=\"head\"><div><h1>趋势与雷达</h1><p>首次使用只有当天快照，缺日断线。任一期缺数据或前期为 0 时，环比显示 —。</p></div><div class=\"actions\"><select class=\"select\" id=\"trendProduct\"></select><select class=\"select\" id=\"trendPeriod\"><option value=\"7\">近 7 天</option><option value=\"14\">近 14 天</option><option value=\"30\">近 30 天</option></select><button class=\"btn primary\" id=\"recordSnapshot\">记录今日快照</button></div></div><div class=\"grid two\"><div class=\"card box\"><div class=\"title\"><h2>每日快照销量</h2><span id=\"trendDelta\" class=\"pill\">环比 —</span></div><div class=\"chart\" id=\"trendChart\"></div><div id=\"trendCompare\"></div></div><div class=\"card box\"><h2>加权三维雷达</h2><div id=\"radarPanel\" class=\"v3-radar\"></div></div></div></section><section class=\"view\" id=\"view-reports\"><div class=\"head\"><div><h1>报告与备份</h1><p>导出当前来源和筛选范围。</p></div><div class=\"actions\"><button class=\"btn primary\" id=\"exportCsv\">下载 CSV</button><button class=\"btn outline\" id=\"exportHtml\">下载 HTML 报告</button></div></div><div class=\"card box\"><div class=\"toolbar\"><input class=\"search\" id=\"reportSearch\" placeholder=\"筛选报告商品\"><span id=\"reportCount\" class=\"muted\"></span></div><div id=\"reportPreview\"></div></div><div class=\"card box\" style=\"margin-top:15px\"><h2>全部状态 JSON</h2><div class=\"actions\"><button class=\"btn ghost\" id=\"exportState\">导出全部状态 JSON</button><label class=\"file-label\">导入全部状态 JSON<input type=\"file\" id=\"stateFile\" accept=\".json\"></label><button class=\"btn ghost\" id=\"exportPrevious\" hidden>下载恢复前备份</button></div><p class=\"muted\">仅接受完整 v3 备份，恢复前自动保留上一份状态。内存模式下请在关闭页面前下载备份。XLSX 导出、实时授权采集和平台 API 留待后续版本。</p></div></section></div></main></div><div class=\"modal-bg\" id=\"modalBg\" role=\"dialog\" aria-modal=\"true\" aria-labelledby=\"modalTitle\"><div class=\"modal\"><h2 id=\"modalTitle\"></h2><div id=\"modalBody\"></div><div class=\"modalfoot\"><button class=\"btn ghost\" id=\"modalCancel\">取消</button><button class=\"btn primary\" id=\"modalConfirm\">保存</button></div></div></div><div id=\"toast\" class=\"toast\" role=\"status\" aria-live=\"polite\"></div>";
 var $=function(s){return document.querySelector(s)},$$=function(s){return Array.prototype.slice.call(document.querySelectorAll(s))};
 var session=openSession(root,Date.now()),state=session.state,handler=null,returnFocus=null;
 function b(){return state.sources[state.activeSource]}function source(){return state.activeSource==="demo"?"演示数据":"已导入"}function mkt(id){return state.markets.find(function(x){return x.id===marketKey(id)})}
+// A29：persist 返回是否真正写入持久存储；失败时切换为仅内存保存并持续显示提示（不依赖瞬时 toast）。
 function persist(){
-  try{session.storage.setItem(KEY,JSON.stringify(state))}
-  catch(e){
-    session.memory=true;
-    toast("本地保存失败，请导出状态 JSON 备份")
+  try{
+    session.storage.setItem(KEY,JSON.stringify(state));
+    if(!session.storage.memoryOnly)session.memory=false;
+    session.persistFailed=false;
+    return true
+  }catch(e){
+    session.memory=true;session.persistFailed=true;
+    syncMemoryWarn();toast("本地保存失败：仅内存保存，请到「报告与备份」导出状态 JSON 备份");return false
   }
 }
+// save() 返回持久化状态（true=已写入本地存储，false=仅内存保存）
 function save(){
   state.lastUpdated=iso();
   b().updatedAt=state.lastUpdated;
   ensureTodaySnapshot(state,state.activeSource,Date.now());
-  persist()
+  var ok=persist();syncMemoryWarn();return ok
+}
+// 保存后的提示：处于仅内存保存时改为备份提醒，不能用「已保存」覆盖写入失败提示
+function savedToast(msg){toast(session.memory?"仅内存保存（未写入本地存储）：请到「报告与备份」导出状态 JSON 备份":msg)}
+// 持续显示仅内存保存与备份操作（不随 toast 消失）
+function syncMemoryWarn(){
+  var w=$("#memoryWarn");if(!w)return;
+  w.hidden=!session.memory;
+  w.innerHTML=session.memory?"<b>仅内存保存：</b>本地存储写入失败或不可用，刷新或关闭页面后本次修改会丢失。请到「报告与备份」导出状态 JSON 备份（恢复前备份此时也可能不可用）。":""
 }
 function toast(x){var t=$("#toast");t.textContent=x;t.classList.add("show");clearTimeout(root.__t);root.__t=setTimeout(function(){t.classList.remove("show")},2400)}
 function fmt(x){return present(x)?Number(x).toLocaleString("zh-CN",{maximumFractionDigits:2}):"—"}
 function money(x,c){return present(x)?fmt(x)+" "+esc(c||""):"—"}
 function calc(p){return evaluateProduct(p,mkt(p.marketId),state.settings.weights)}
 function syncStatus(){var t=state.lastUpdated?new Date(state.lastUpdated).toLocaleString("zh-CN"):"尚未保存";$("#status").innerHTML=(session.memory?"<b>内存模式 · 请导出备份</b> · ":"")+"数据来源：<b>"+esc(source())+"</b> · 更新时间："+esc(t);$("#sideSource").textContent="来源："+source();$("#sideUpdated").textContent="更新时间："+t;try{$("#exportPrevious").hidden=!session.storage.getItem(BACKUP_KEY)}catch(e){$("#exportPrevious").hidden=true}
-  $("#sourceSelect").value=state.activeSource;$("#scoreSource").value=state.activeSource}
+  $("#sourceSelect").value=state.activeSource;$("#scoreSource").value=state.activeSource;syncMemoryWarn()}
 function line(points){
   var vals=points.map(function(x){return x.sales}).filter(finite);
   if(!vals.length)return "";
@@ -1411,7 +1590,7 @@ function saveMarket(old){
     if(vals.commissionRate===null||vals.commissionRate<0||vals.commissionRate>.9999)throw formError("平台佣金率应在 0% 至 99.99% 之间","mf");
     var r=saveMarketRecord(state,vals,old);
     if(!r.ok)throw formError(r.message,r.field);
-    save();closeModal();renderAll();toast("市场配置已保存");return true
+    save();closeModal();renderAll();savedToast("市场配置已保存");return true
   }catch(e){toast(e.message);if(e.fieldId){var el=$("#"+e.fieldId);if(el&&el.focus)el.focus()}return false}
 }
 function mrMissing(v){return v===null||v===""||v===undefined}
@@ -1437,7 +1616,7 @@ function saveProduct(old){
       rating:num("pr",0,5),ratingCount:num("pc",0),demandScore:num("pd",0,100),competitorCount:num("px",0),riskLevel:$("#risk").value||null,status:$("#pst").value};
     var r=saveProductRecord(state,vals,old,state.activeSource);
     if(!r.ok)throw formError(r.message,r.field);
-    save();closeModal();renderAll();toast(old?"商品已更新":"商品已新增");return true
+    save();closeModal();renderAll();savedToast(old?"商品已更新":"商品已新增");return true
   }catch(e){toast(e.message);if(e.fieldId){var el=$("#"+e.fieldId);if(el&&el.focus)el.focus()}return false}
 }
 function showProduct(id){var p=id?b().products.find(function(x){return x.id===id}):null;openModal(p?"编辑商品":"新增商品",productForm(p,{markets:state.markets,idLocked:!!(p&&isProductReferenced(state,p.id))}),function(){return saveProduct(p)},"#pn")}
@@ -1456,7 +1635,7 @@ function saveComp(old){
     if(check.errors.length)throw new Error(check.errors.join("；"));
     var x=b(),k=old?compKey(old):"";
     x.competitors=mergeCompetitors(x.competitors.filter(function(z){return compKey(z)!==k}),check.rows);
-    save();closeModal();renderAll();toast("竞品已保存")
+    save();closeModal();renderAll();savedToast("竞品已保存")
   }catch(e){toast(e.message);return false}
 }
 function showComp(k){var c=k?b().competitors.find(function(x){return compKey(x)===k}):null;openModal(c?"编辑竞品":"手工录入竞品",compForm(c),function(){return saveComp(c)},"#cm")}
@@ -1466,28 +1645,39 @@ function switchDataSource(src){state.activeSource=src==="imported"?"imported":"d
 function bind(){ $$(".nav button").forEach(function(x){x.onclick=function(){showView(x.dataset.view)}});$$("[data-go]").forEach(function(x){x.onclick=function(){showView(x.dataset.go)}});$("#hamb").onclick=function(){$("#side").classList.toggle("open")};$("#sourceSelect").onchange=function(){switchDataSource(this.value)};$("#scoreSource").onchange=function(){switchDataSource(this.value)};$("#overviewPeriod").onchange=renderOverview;$("#productSearch").oninput=renderProducts;$("#productStatus").onchange=renderProducts;$("#competitorSearch").oninput=renderCompetitors;$("#reportSearch").oninput=renderReports;$("#scoreProduct").onchange=function(){state.settings.selectedProductId=this.value;renderScoring();renderTrends()};$("#trendProduct").onchange=function(){state.settings.selectedProductId=this.value;renderTrends()};$("#trendPeriod").onchange=renderTrends;$("#applyWeights").onclick=function(){
   var weights=parseWeights({demand:$("#weightDemand").value,competition:$("#weightCompetition").value,logistics:$("#weightLogistics").value});
   if(!weights){toast(WEIGHT_ERROR);return}
-  state.settings.weights=weights;save();renderAll();toast("权重已应用")
+  state.settings.weights=weights;save();renderAll();savedToast("权重已应用")
 };
-$("#addProduct").onclick=function(){showProduct()};$("#addMarket").onclick=function(){openModal("添加市场",marketForm(),function(){return saveMarket(null)},"#mi")};$("#addCompetitor").onclick=function(){showComp()};$("#recordSnapshot").onclick=function(){var changed=ensureTodaySnapshot(state,state.activeSource,Date.now());save();renderAll();toast(changed?"今日快照已记录":"今日快照已更新")};$("#exportCsv").onclick=function(){var q=reportRows(reportProducts(),b().competitors,state.markets,source(),state.settings.weights),csvRows=q.rows.concat([["竞品记录"].concat(FIELDS)],b().competitors.map(function(c){return["竞品"].concat(FIELDS.map(function(k){return c[k]}))}));download("crossborder-radar-"+day()+".csv",toCsv(csvRows),"text/csv;charset=utf-8");toast("CSV 已下载")};$("#exportHtml").onclick=function(){download("crossborder-radar-report-"+day()+".html",htmlReport({products:reportProducts(),competitors:b().competitors,markets:state.markets,source:source(),weights:state.settings.weights,generatedAt:iso()}),"text/html;charset=utf-8");toast("HTML 报告已下载")};$("#exportState").onclick=function(){download("crossborder-radar-state-"+day()+".json",JSON.stringify(state,null,2),"application/json;charset=utf-8");toast("状态 JSON 已下载")};$("#competitorFile").onchange=function(){
-  var f=this.files[0];if(!f)return;
+$("#addProduct").onclick=function(){showProduct()};$("#addMarket").onclick=function(){openModal("添加市场",marketForm(),function(){return saveMarket(null)},"#mi")};$("#addCompetitor").onclick=function(){showComp()};$("#recordSnapshot").onclick=function(){var changed=ensureTodaySnapshot(state,state.activeSource,Date.now());save();renderAll();savedToast(changed?"今日快照已记录":"今日快照已更新")};$("#exportCsv").onclick=function(){var q=reportRows(reportProducts(),b().competitors,state.markets,source(),state.settings.weights),csvRows=q.rows.concat([["竞品记录"].concat(FIELDS)],b().competitors.map(function(c){return["竞品"].concat(FIELDS.map(function(k){return c[k]}))}));download("crossborder-radar-"+day()+".csv",toCsv(csvRows),"text/csv;charset=utf-8");toast("CSV 已下载")};$("#exportHtml").onclick=function(){download("crossborder-radar-report-"+day()+".html",htmlReport({products:reportProducts(),competitors:b().competitors,markets:state.markets,source:source(),weights:state.settings.weights,generatedAt:iso()}),"text/html;charset=utf-8");toast("HTML 报告已下载")};$("#exportState").onclick=function(){download("crossborder-radar-state-"+day()+".json",JSON.stringify(state,null,2),"application/json;charset=utf-8");toast("状态 JSON 已下载")};$("#competitorFile").onchange=function(){
+  var f=this.files[0];this.value="";if(!f)return;
+  var limitMsg=fileSizeError(f,"竞品文件");
+  if(limitMsg){$("#importMsg").innerHTML='<div class="notice warn">'+esc(limitMsg)+'</div>';toast(limitMsg);return}
   var rr=new FileReader();
   rr.onload=function(){
     var previousSource=state.activeSource;
     var z=importCompetitors(state,String(rr.result),f.name.toLowerCase().endsWith(".json")?"json":"csv");
-    $("#importMsg").innerHTML=z.errors.length?'<div class="notice warn">'+z.errors.map(esc).join("<br>")+"</div>":"";
-    if(z.rows.length){
+    if(z.merged){
       if(previousSource!==state.activeSource)pnSelected=null;
       $("#competitorSearch").value="";
       save();renderAll();
-      if(z.errors.length)$("#importMsg").innerHTML='<div class="notice warn"><b>部分导入：</b>成功导入 '+z.rows.length+' 条有效记录，明确跳过 '+z.errors.length+' 条异常记录（未闭合引号或错列行不会合并入库）。</div><div class="notice warn">'+z.errors.slice(0,20).map(esc).join("<br>")+'</div>';
-      toast("已切换到已导入区，导入 "+z.rows.length+" 条竞品"+(z.errors.length?"，跳过 "+z.errors.length+" 条异常行":""))
+      var summary="新增 "+z.added+" 条，覆盖 "+z.updated+" 条"+(z.conflicts?"，冲突未覆盖 "+z.conflicts+" 条":"")+(z.errors.length?"，跳过/异常 "+z.errors.length+" 条":"");
+      if(z.errors.length){
+        $("#importMsg").innerHTML='<div class="notice warn"><b>部分导入：</b>'+esc(summary)+'。异常记录不会合并入库；冲突记录保留原值，请确认后重试。</div>'+errorDetailsHtml(z.errors)
+      }else{
+        $("#importMsg").innerHTML='<div class="notice">已导入：'+esc(summary)+'。</div>'
+      }
+      savedToast("已切换到已导入区："+summary)
+    }else{
+      $("#importMsg").innerHTML=z.errors.length?('<div class="notice warn"><b>未导入任何记录：</b>'+esc("冲突未覆盖 "+z.conflicts+" 条，异常 "+z.errors.length+" 条")+'</div>'+errorDetailsHtml(z.errors)):"";
+      if(z.errors.length)toast("未导入任何记录，请查看导入提示")
     }
   };
   rr.onerror=function(){toast("竞品文件读取失败")};
-  rr.readAsText(f,"UTF-8");this.value=""
+  rr.readAsText(f,"UTF-8")
 };
 $("#stateFile").onchange=function(){
-  var f=this.files[0];if(!f)return;
+  var f=this.files[0];this.value="";if(!f)return;
+  var limitMsg=fileSizeError(f,"状态备份文件");
+  if(limitMsg){toast(limitMsg);return}
   var rr=new FileReader();
   rr.onload=function(){
     var result=restoreState(String(rr.result),state,session.storage,Date.now());
@@ -1498,7 +1688,7 @@ $("#stateFile").onchange=function(){
     renderAll();toast("状态已恢复，可下载恢复前备份")
   };
   rr.onerror=function(){toast("状态文件读取失败")};
-  rr.readAsText(f,"UTF-8");this.value=""
+  rr.readAsText(f,"UTF-8")
 };
 $("#exportPrevious").onclick=function(){
   try{
@@ -1506,7 +1696,7 @@ $("#exportPrevious").onclick=function(){
     if(backup)download("crossborder-radar-before-restore-"+day()+".json",backup,"application/json;charset=utf-8")
   }catch(e){toast("无法读取恢复前备份")}
 };
-$("#productBody").onclick=function(e){var z=e.target.closest("[data-action]");if(!z)return;var x=b(),p=x.products.find(function(q){return q.id===z.dataset.id});if(z.dataset.action==="edit-product")showProduct(z.dataset.id);if(z.dataset.action==="delete-product"&&p){x.products=x.products.filter(function(q){return q.id!==p.id});save();renderAll();toast("商品已删除")}};$("#marketGrid").onclick=function(e){var z=e.target.closest("[data-action]");if(z){var m=state.markets.find(function(q){return q.id===z.dataset.id});openModal("编辑市场",marketForm(m,{idLocked:isMarketReferenced(state,m.id)}),function(){return saveMarket(m)},"#mn")}};$("#competitorBody").onclick=function(e){var z=e.target.closest("[data-action]");if(!z)return;var c=b().competitors.find(function(q){return compKey(q)===z.dataset.key});if(!c)return;if(z.dataset.action==="edit-comp")showComp(z.dataset.key);if(z.dataset.action==="delete-comp"){b().competitors=b().competitors.filter(function(q){return compKey(q)!==z.dataset.key});save();renderAll();toast("竞品已删除")}};$("#modalCancel").onclick=closeModal;$("#modalConfirm").onclick=function(){if(!handler||handler()!==false)closeModal()};document.addEventListener("keydown",function(e){if(e.key==="Escape"&&$("#modalBg").classList.contains("open"))closeModal();if(e.key==="Tab"&&$("#modalBg").classList.contains("open")){var f=$("#modalBg").querySelectorAll("button,input,select,textarea");if(!f.length)return;var a=f[0],z=f[f.length-1];if(e.shiftKey&&document.activeElement===a){e.preventDefault();z.focus()}else if(!e.shiftKey&&document.activeElement===z){e.preventDefault();a.focus()}}})}
+$("#productBody").onclick=function(e){var z=e.target.closest("[data-action]");if(!z)return;var x=b(),p=x.products.find(function(q){return q.id===z.dataset.id});if(z.dataset.action==="edit-product")showProduct(z.dataset.id);if(z.dataset.action==="delete-product"&&p){x.products=x.products.filter(function(q){return q.id!==p.id});save();renderAll();savedToast("商品已删除")}};$("#marketGrid").onclick=function(e){var z=e.target.closest("[data-action]");if(z){var m=state.markets.find(function(q){return q.id===z.dataset.id});openModal("编辑市场",marketForm(m,{idLocked:isMarketReferenced(state,m.id)}),function(){return saveMarket(m)},"#mn")}};$("#competitorBody").onclick=function(e){var z=e.target.closest("[data-action]");if(!z)return;var c=b().competitors.find(function(q){return compKey(q)===z.dataset.key});if(!c)return;if(z.dataset.action==="edit-comp")showComp(z.dataset.key);if(z.dataset.action==="delete-comp"){b().competitors=b().competitors.filter(function(q){return compKey(q)!==z.dataset.key});save();renderAll();savedToast("竞品已删除")}};$("#modalCancel").onclick=closeModal;$("#modalConfirm").onclick=function(){if(!handler||handler()!==false)closeModal()};document.addEventListener("keydown",function(e){if(e.key==="Escape"&&$("#modalBg").classList.contains("open"))closeModal();if(e.key==="Tab"&&$("#modalBg").classList.contains("open")){var f=$("#modalBg").querySelectorAll("button,input,select,textarea");if(!f.length)return;var a=f[0],z=f[f.length-1];if(e.shiftKey&&document.activeElement===a){e.preventDefault();z.focus()}else if(!e.shiftKey&&document.activeElement===z){e.preventDefault();a.focus()}}})}
 // ===================== v3.2 界面 =====================
 var TOOLS_KEY=KEY+"-tools",tools=null,pnSelected=null,matrixLast=null,pnRenderedKey=null;
 function demoMatrixRows(){return[

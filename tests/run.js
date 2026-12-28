@@ -712,8 +712,8 @@ t("r5-P1 恢复后的 1e-7 小汇率市场经表单保存路径只改名称也�
   assert.strictEqual(s.markets[0].name,"只改了名称");
 });
 // A-v3.2 独立复审。用内存中的页面元素和下载接收器驱动单文件的实际事件处理函数。
-function reviewPage(state=c.defaultState(),savedTools){
-  const elements=new Map(),downloads=[],storage=storageFor(state);
+function reviewPage(state=c.defaultState(),savedTools,storageOverride){
+  const elements=new Map(),downloads=[],storage=storageOverride||storageFor(state);
   if(savedTools)storage.setItem(key+"-tools",JSON.stringify(savedTools));
   function element(selector){
     if(!elements.has(selector))elements.set(selector,{
@@ -1280,4 +1280,364 @@ t("R2-P2-04 UTC 跨四位年份拒绝解析和恢复，合法边界保留",()=>{
     assert.match(r.errors[0],/表头重复：price/);
   });
 }
+// FC-R2-20261228 A21–A30：竞品导入别名冲突、跨店保留、统计、严格数字、商品计数、编号 trim、仅内存保存与文件上限。
+{
+  const H="market,store,productId,title,price,sales,rating,ratingCount,weightKg,source,captureTime,notes";
+  const line=(o)=>["us",o.store==null?"店A":o.store,o.productId==null?"I1":o.productId,o.title==null?"标题":o.title,o.price==null?"12":o.price,o.sales==null?"3":o.sales,o.rating==null?"4.5":o.rating,o.ratingCount==null?"2":o.ratingCount,o.weightKg==null?".5":o.weightKg,o.source==null?"手工":o.source,o.captureTime==null?"2026-12-27":o.captureTime,o.notes==null?"":o.notes].join(",");
+  const csvOf=(...rows)=>[H].concat(rows).join("\n");
+  t("A21 JSON 行内业务别名归一后冲突拒绝并显示两个字段名，CSV 与普通导入正常",()=>{
+    const s=c.defaultState(),before=JSON.stringify(s);
+    const pairs=[["价格",99,"price"],["Price",99,"price"],["销量",9,"sales"],["评分数",9,"ratingCount"],["重量kg",1,"weightKg"],["商品编号","X2","productId"],["采集时间","2026-12-28","captureTime"],["标题","另一标题","title"],["店铺","店B","store"],["来源","别的来源","source"]];
+    for(const [alias,value,field] of pairs){
+      const r=c.importCompetitors(s,JSON.stringify([{...comp,[alias]:value}]),"json");
+      assert.strictEqual(r.rows.length,0,alias);
+      assert.match(r.errors[0],/第 1 行无效/);
+      assert.match(r.errors[0],/字段重复/);
+      assert(r.errors[0].includes("「"+field+"」")&&r.errors[0].includes("「"+alias+"」"),r.errors[0]);
+      assert(r.errors[0].includes("都对应字段 "+field),r.errors[0]);
+    }
+    assert.match(c.parseCompetitorImport(JSON.stringify([comp,{...comp,productId:"I2","价格":99}]),"json",false,s.markets).errors[0],/第 2 行无效[^]*字段重复/);
+    assert.match(c.importCompetitors(s,JSON.stringify([{...comp,"市场":"jp"}]),"json").errors[0],/市场字段重复/);
+    assert.match(c.importCompetitors(s,JSON.stringify([{...comp,currency:"USD","币种":"EUR"}]),"json").errors[0],/币种字段重复/);
+    assert.strictEqual(JSON.stringify(s),before,"冲突不得写入或切换来源");
+    const matrix=c.parseCompetitorImport(JSON.stringify([{...comp,price:10,"价格":99}]),"json",true,s.markets);
+    assert.strictEqual(matrix.rows.length,0);assert.match(matrix.errors[0],/字段重复/);
+    // 普通 CSV 导入正常
+    const fromCsv=c.importCompetitors(s,csvOf(line({store:"店A",productId:"C1"})),"csv");
+    assert.strictEqual(fromCsv.errors.length,0);assert.strictEqual(fromCsv.rows[0].productId,"C1");
+    // 仅出现单一中文别名时按规范字段读取
+    const s2=c.defaultState(),only={...comp};delete only.price;only["价格"]=15;delete only.title;only["标题"]="中文标题";only.productId="ONLY1";
+    const one=c.importCompetitors(s2,JSON.stringify([only]),"json");
+    assert.strictEqual(one.errors.length,0,JSON.stringify(one.errors));
+    assert.strictEqual(one.rows[0].price,15);assert.strictEqual(one.rows[0].title,"中文标题");
+    assert.strictEqual(s2.sources.imported.competitors[0].price,15);
+  });
+  t("A22 同市场同商品同日跨店不静默覆盖，同店更新保持",()=>{
+    const s=c.defaultState();
+    const r1=c.importCompetitors(s,JSON.stringify([{...comp,store:"店A",price:10}]),"json");
+    assert.deepStrictEqual([r1.added,r1.updated],[1,0]);
+    const r2=c.importCompetitors(s,JSON.stringify([{...comp,store:"店B",price:20}]),"json");
+    assert.deepStrictEqual([r2.added,r2.updated],[1,0],"跨店同商品同日应新增而不是覆盖");
+    let rows=s.sources.imported.competitors;
+    assert.strictEqual(rows.length,2);
+    assert.deepStrictEqual(rows.map(x=>[x.store,x.price]).sort(),[["店A",10],["店B",20]]);
+    const r3=c.importCompetitors(s,JSON.stringify([{...comp,store:"店A",price:11}]),"json");
+    assert.deepStrictEqual([r3.added,r3.updated],[0,1],"同店更新保持");
+    rows=s.sources.imported.competitors;
+    assert.strictEqual(rows.length,2);
+    assert.strictEqual(rows.find(x=>x.store==="店A").price,11);
+    assert.strictEqual(rows.find(x=>x.store==="店B").price,20);
+    // 备份校验接受跨店两条
+    const next=c.defaultState();next.activeSource="imported";next.sources.imported.competitors=rows;
+    const restored=c.restoreState(JSON.stringify(next),c.defaultState(),storageFor(c.defaultState()),when);
+    assert.strictEqual(restored.ok,true,restored.message);
+  });
+  t("A23 导入分别统计新增、覆盖、冲突与跳过，重复导入不报新增",()=>{
+    const s=c.defaultState();
+    const csv=csvOf(line({store:"店A",productId:"I1",price:10}),line({store:"店B",productId:"I2",price:20}),line({store:"店A",productId:"I3",price:"0x10"}),line({store:"店A",productId:"I4",sales:"1.5"}));
+    const r=c.importCompetitors(s,csv,"csv");
+    assert.deepStrictEqual([r.added,r.updated,r.conflicts,r.skipped],[2,0,0,2]);
+    assert.strictEqual(r.errors.length,2);
+    assert.strictEqual(s.sources.imported.competitors.length,2);
+    const again=c.importCompetitors(s,csv,"csv");
+    assert.deepStrictEqual([again.added,again.updated,again.conflicts,again.skipped],[0,2,0,2],"重复导入不得报新增");
+    assert.strictEqual(s.sources.imported.competitors.length,2);
+    // 旧键冲突：历史旧记录带首尾空格，新行去空格后同键 → 冲突不覆盖
+    s.sources.imported.competitors.push({...comp,store:"店C",productId:"OLD ",title:"旧记录"});
+    const r3=c.importCompetitors(s,JSON.stringify([{...comp,store:"店C",productId:"OLD",title:"新记录"}]),"json");
+    assert.deepStrictEqual([r3.added,r3.updated,r3.conflicts,r3.skipped,r3.merged],[0,0,1,0,0]);
+    assert(r3.errors.some(e=>e.includes("首尾空格")&&e.includes("OLD ")),JSON.stringify(r3.errors));
+    assert.strictEqual(s.sources.imported.competitors.find(x=>x.productId==="OLD ").title,"旧记录");
+    assert.strictEqual(s.sources.imported.competitors.some(x=>x.title==="新记录"),false);
+  });
+  t("A24 价格文本拒绝进制前缀，十进制 16.00 正常",()=>{
+    for(const bad of ["0x10","0X10","0b10","0o10","0x1p4"]){
+      for(const format of ["json","csv"]){
+        const s=c.defaultState();
+        const input=format==="json"?JSON.stringify([{...comp,price:bad}]):csvOf(line({price:bad}));
+        const r=c.importCompetitors(s,input,format);
+        assert.strictEqual(r.rows.length,0,format+" "+bad);
+        assert.match(r.errors[0],/价格/);
+        assert.strictEqual(s.sources.imported.competitors.length,0);
+      }
+    }
+    const ok=c.parseCompetitorImport(JSON.stringify([{...comp,price:"16.00"}]),"json");
+    assert.strictEqual(ok.errors.length,0,JSON.stringify(ok.errors));
+    assert.strictEqual(ok.rows[0].price,16);
+    assert.strictEqual(c.parseDecimalNumber("0x10"),null);
+    assert.strictEqual(c.parseDecimalNumber("16.00"),16);
+    assert.strictEqual(c.parseDecimalNumber("2.5e1"),25);
+    assert.strictEqual(c.parseDecimalNumber("-3"),-3);
+    // 表单保存路径同样拒绝进制前缀（价格字段）
+    const p=c.saveProductRecord(c.defaultState(),{id:"HEX",name:"进制",marketId:"us",price:"0x10"},null,"demo");
+    assert.strictEqual(p.ok,false);assert.match(p.message,/有效数字/);
+  });
+  t("A25 销量与评分数安全整数校验，边界两侧",()=>{
+    const max=9007199254740991;
+    for(const field of ["sales","ratingCount"]){
+      const label=field==="sales"?"销量":"评分数";
+      for(const good of [String(max+1).slice(0,16),max]){}
+      const okStr=c.parseCompetitorImport(JSON.stringify([{...comp,[field]:String(max)}]),"json");
+      assert.strictEqual(okStr.rows.length,1,field+" max 文本应合法");
+      assert.strictEqual(okStr.rows[0][field],max);
+      const okNum=c.parseCompetitorImport(JSON.stringify([{...comp,[field]:max}]),"json");
+      assert.strictEqual(okNum.rows.length,1,field+" max 数字应合法");
+      assert.strictEqual(okNum.rows[0][field],max);
+      const okBelow=c.parseCompetitorImport(JSON.stringify([{...comp,[field]:max-1}]),"json");
+      assert.strictEqual(okBelow.rows.length,1);
+      for(const bad of [String(max+1).slice(0,16),String(max+2),"9007199254740992","9007199254740993","9999999999999999",1e21]){
+        const r=c.parseCompetitorImport(JSON.stringify([{...comp,[field]:bad}]),"json");
+        assert.strictEqual(r.rows.length,0,field+" "+bad);
+        assert.match(r.errors[0],new RegExp(label));
+      }
+      // JSON 数字 9007199254740993 解析后为 9007199254740992（非安全整数）→ 拒绝
+      const numOver=c.parseCompetitorImport(JSON.stringify([{...comp,[field]:9007199254740993}]),"json");
+      assert.strictEqual(numOver.rows.length,0);assert.match(numOver.errors[0],new RegExp(label));
+    }
+    const csvGood=csvOf(line({sales:"9007199254740991",ratingCount:"9007199254740991"}));
+    const rg=c.parseCompetitorImport(csvGood,"csv");
+    assert.strictEqual(rg.errors.length,0,JSON.stringify(rg.errors));
+    assert.strictEqual(rg.rows[0].sales,max);assert.strictEqual(rg.rows[0].ratingCount,max);
+    const rb=c.parseCompetitorImport(csvOf(line({sales:"9007199254740993"})),"csv");
+    assert.strictEqual(rb.rows.length,0);assert.match(rb.errors[0],/销量/);
+  });
+  t("A26 计数拒绝 1e-500 下溢，显式零与精确零可用",()=>{
+    for(const field of ["sales","ratingCount"]){
+      const label=field==="sales"?/销量/:/评分数/;
+      for(const bad of ["1e-500","1e-400","5e-324","1e-5","1.5"]){
+        const r=c.parseCompetitorImport(JSON.stringify([{...comp,[field]:bad}]),"json");
+        assert.strictEqual(r.rows.length,0,field+" "+bad);
+        assert.match(r.errors[0],label);
+      }
+      for(const zero of ["0","0.0","0e-500",0]){
+        const r=c.parseCompetitorImport(JSON.stringify([{...comp,[field]:zero}]),"json");
+        assert.strictEqual(r.rows.length,1,field+" zero "+zero);
+        assert.strictEqual(r.rows[0][field],0);
+      }
+    }
+    assert.strictEqual(c.parseCountValue("1e-500"),null);
+    assert.strictEqual(c.parseCountValue("0e-500"),0);
+    assert.strictEqual(c.parseCountValue("1.5"),null);
+    assert.strictEqual(c.parseCountValue("1.5e1"),15);
+    assert.strictEqual(c.parseCountValue("1e3"),1000);
+    assert.strictEqual(c.parseCountValue("1e400"),null);
+    assert.strictEqual(c.parseCountValue("0x10"),null);
+    assert.strictEqual(c.parseCountValue(""),undefined);
+  });
+  t("A27 商品保存与备份恢复共用计数校验，小数计数拒绝、空值待补与评分 4.5 合法",()=>{
+    const s=c.defaultState();
+    const base={id:"NEW1",name:"测试商品",marketId:"us",price:10};
+    for(const [field,label] of [["sales30","销量"],["ratingCount","评分数"],["competitorCount","竞品数"]]){
+      for(const bad of [1.2,"1.2","1e-500","9007199254740993","0x10","1e2.5"]){
+        const r=c.saveProductRecord(s,{...base,[field]:bad},null,"demo");
+        assert.strictEqual(r.ok,false,field+" "+bad);
+        assert.match(r.message,new RegExp(label));
+      }
+      const okMax=c.saveProductRecord(s,{...base,id:"MAX-"+field,[field]:"9007199254740991"});
+      assert.strictEqual(okMax.ok,true,JSON.stringify(okMax));
+      assert.strictEqual(okMax.product[field],9007199254740991);
+      const okZero=c.saveProductRecord(s,{...base,id:"ZERO-"+field,[field]:0});
+      assert.strictEqual(okZero.ok,true,JSON.stringify(okZero));
+    }
+    const empty=c.saveProductRecord(s,{...base,id:"EMPTY",sales30:null,ratingCount:"",rating:4.5,demandScore:"88.5"});
+    assert.strictEqual(empty.ok,true,JSON.stringify(empty));
+    assert.strictEqual(empty.product.sales30,null);assert.strictEqual(empty.product.ratingCount,null);assert.strictEqual(empty.product.competitorCount,null);
+    assert.strictEqual(empty.product.rating,4.5);assert.strictEqual(empty.product.demandScore,88.5);
+    for(const patch of [{sales30:1.2},{ratingCount:1.2},{competitorCount:1.2},{sales30:9007199254740992},{ratingCount:9007199254740992},{competitorCount:"1e-500"}]){
+      const next=JSON.parse(JSON.stringify(c.defaultState()));
+      Object.assign(next.sources.demo.products[0],patch);
+      const st=storageFor(c.defaultState());
+      const r=c.restoreState(JSON.stringify(next),c.defaultState(),st,when);
+      assert.strictEqual(r.ok,false,JSON.stringify(patch));
+      assert.strictEqual(st.writes.length,0);
+    }
+    const goodNext=JSON.parse(JSON.stringify(c.defaultState()));
+    goodNext.sources.demo.products[0].rating=4.5;goodNext.sources.demo.products[0].sales30=null;
+    const goodRestore=c.restoreState(JSON.stringify(goodNext),c.defaultState(),storageFor(c.defaultState()),when);
+    assert.strictEqual(goodRestore.ok,true,goodRestore.message);
+  });
+  t("A28 竞品商品编号首尾去空格并保留内部空格与前导零，旧键冲突先提示",()=>{
+    const r=c.parseCompetitorImport(JSON.stringify([{...comp,productId:"  00A B  "}]),"json");
+    assert.strictEqual(r.errors.length,0,JSON.stringify(r.errors));
+    assert.strictEqual(r.rows[0].productId,"00A B");
+    for(const text of ["商品 ID","productId","商品编号","product_id"]){}
+    const s=c.defaultState();
+    const first=c.importCompetitors(s,JSON.stringify([{...comp,store:"店A",productId:" a ",price:10}]),"json");
+    assert.strictEqual(first.rows[0].productId,"a");assert.strictEqual(first.added,1);
+    const again=c.importCompetitors(s,JSON.stringify([{...comp,store:"店A",productId:"a",price:11}]),"json");
+    assert.deepStrictEqual([again.added,again.updated],[0,1],"带空格的 a 与 a 归一到同一记录");
+    assert.strictEqual(s.sources.imported.competitors.length,1);
+    assert.strictEqual(s.sources.imported.competitors[0].price,11);
+    assert.strictEqual(c.compKey({...comp,store:"店A",productId:" a "}),c.compKey({...comp,store:"店A",productId:"a"}));
+    assert.notStrictEqual(c.compKey({...comp,store:"店A",productId:"a"}),c.compKey({...comp,store:"店A",productId:"A"}));
+    // 历史旧记录带首尾空格：新导入去空格后同键 → 先提示冲突，不覆盖旧记录
+    const legacyState=c.defaultState();
+    legacyState.sources.imported.competitors=[{...comp,store:"店A",productId:"OLD ",price:10,title:"旧记录"}];
+    const conflict=c.importCompetitors(legacyState,JSON.stringify([{...comp,store:"店A",productId:"OLD",price:20,title:"新记录"}]),"json");
+    assert.deepStrictEqual([conflict.conflicts,conflict.merged,conflict.added,conflict.updated],[1,0,0,0]);
+    assert(conflict.errors.some(e=>e.includes("首尾空格")&&e.includes("OLD ")),JSON.stringify(conflict.errors));
+    assert.strictEqual(legacyState.sources.imported.competitors.length,1);
+    assert.strictEqual(legacyState.sources.imported.competitors[0].title,"旧记录");
+  });
+  t("A29 存储配额不足时持续显示仅内存保存提示，不被成功 toast 覆盖",()=>{
+    const s=c.defaultState(),before=JSON.stringify(s),data=new Map([[key,JSON.stringify(s)]]),writes=[];
+    let failing=false;
+    const storage={writes,getItem:k=>data.get(k)??null,setItem(k,v){writes.push(k);if(failing)throw new Error("存储空间不足");data.set(k,v)}};
+    const {element}=reviewPage(s,undefined,storage);
+    const bootWrites=writes.length;
+    assert.strictEqual(element("#memoryWarn").hidden,true,"初始本地存储正常时不显示内存提示");
+    failing=true;
+    element("#addProduct").onclick();
+    element("#pn").value="配额测试";element("#pi").value="QUOTA1";element("#pm").value="us";element("#pp").value="10";
+    element("#modalConfirm").onclick();
+    assert(storage.writes.length>bootWrites,"保存时必须尝试写入存储（配额不足抛错）");
+    assert.strictEqual(element("#memoryWarn").hidden,false);
+    assert.match(element("#memoryWarn").innerHTML,/仅内存保存/);
+    assert.match(element("#memoryWarn").innerHTML,/导出状态 JSON 备份/);
+    assert.match(element("#toast").textContent,/仅内存保存/);
+    assert.doesNotMatch(element("#toast").textContent,/商品已新增/);
+    // 后续保存类操作的成功提示不能覆盖内存保存提醒
+    element("#weightDemand").value="40";element("#weightCompetition").value="30";element("#weightLogistics").value="30";
+    element("#applyWeights").onclick();
+    assert.match(element("#toast").textContent,/仅内存保存/);
+    assert.strictEqual(element("#memoryWarn").hidden,false);
+    // 内存中的修改仍然生效（仅未落盘）：QUOTA1 此刻尚未写入存储，恢复保存后再核对
+    assert.strictEqual(JSON.parse(storage.getItem(key)).sources.demo.products.some(p=>p.id==="QUOTA1"),false);
+    // 存储恢复正常后再次保存成功，横幅消失且 toast 恢复普通成功提示
+    failing=false;
+    element("#addProduct").onclick();
+    element("#pn").value="恢复后";element("#pi").value="QUOTA2";element("#pm").value="us";element("#pp").value="10";
+    element("#modalConfirm").onclick();
+    assert.strictEqual(element("#memoryWarn").hidden,true);
+    assert.match(element("#toast").textContent,/商品已新增/);
+    assert.notStrictEqual(storage.getItem(key),before);
+    const saved=JSON.parse(storage.getItem(key));
+    assert.strictEqual(saved.sources.demo.products.some(p=>p.id==="QUOTA1"),true,"仅内存保存的商品在存储恢复后一并落盘");
+    assert.strictEqual(saved.sources.demo.products.some(p=>p.id==="QUOTA2"),true);
+  });
+  t("A30 超限文件在读取前拦截且不改动当前数据，错误首屏 20 条并可查看完整明细",()=>{
+    const err=c.fileSizeError({size:c.MAX_IMPORT_BYTES+1},"竞品文件");
+    assert.match(err,/过大/);assert.match(err,/未读取也未改动当前数据/);
+    assert.strictEqual(c.fileSizeError({size:c.MAX_IMPORT_BYTES},"竞品文件"),"");
+    const errors=Array.from({length:35},(_,i)=>"第 "+(i+1)+" 行无效：销量");
+    const h=c.errorDetailsHtml(errors);
+    assert.strictEqual((h.match(/<div>· /g)||[]).length,20,"首屏仅显示前 20 条");
+    assert.match(h,/<details>/);
+    assert.match(h,/查看全部 35 条完整明细/);
+    assert.match(h,/第 35 行无效/);
+    assert(!c.errorDetailsHtml(errors.slice(0,5)).includes("<details>"));
+    const evil=c.errorDetailsHtml(["<img src=x onerror=1>"]);
+    assert(!evil.includes("<img"));assert(evil.includes("&lt;img"));
+    // 导入 UI：超限文件不进入 FileReader（vm 内未定义 FileReader，若读取会抛错），且状态不变
+    const s=c.defaultState(),{element,storage}=reviewPage(s),bootWrites=storage.writes.length;
+    assert.strictEqual(vm.runInNewContext("typeof FileReader"),"undefined");
+    const input=element("#competitorFile");
+    input.files=[{name:"big.json",size:c.MAX_IMPORT_BYTES+1,type:"application/json"}];
+    input.onchange();
+    assert.match(element("#importMsg").innerHTML,/过大/);
+    assert.match(element("#importMsg").innerHTML,/未读取也未改动当前数据/);
+    assert.match(element("#toast").textContent,/过大/);
+    assert.strictEqual(storage.writes.length,bootWrites,"超限导入不得触发任何存储写入");
+    assert.strictEqual(s.sources.imported.competitors.length,0);
+    assert.strictEqual(input.value,"");
+    // 恢复 UI：超限备份文件同样在读取前拦截
+    const backupInput=element("#stateFile");
+    backupInput.files=[{name:"big-backup.json",size:c.MAX_IMPORT_BYTES+1,type:"application/json"}];
+    backupInput.onchange();
+    assert.match(element("#toast").textContent,/状态备份文件过大/);
+    assert.strictEqual(storage.writes.length,bootWrites,"超限恢复不得触发任何存储写入");
+  });
+}
+
+  t("A26 复验 JSON 裸数字先保留原文：1e-500 与 1.00000000000000001 报行错不写入",()=>{
+    const rawObj=(field,raw,base)=>{const o={...comp,...(base||{})};delete o[field];return JSON.stringify(o).slice(0,-1)+","+JSON.stringify(field)+":"+raw+"}"};
+    const withRaw=(field,raw,base)=>"["+rawObj(field,raw,base)+"]";
+    const safe=9007199254740991;
+    for(const field of ["sales","ratingCount"]){
+      const label=field==="sales"?/销量/:/评分数/;
+      for(const raw of ["1e-500","1.00000000000000001"]){
+        const text=withRaw(field,raw);
+        assert(text.includes(JSON.stringify(field)+":"+raw),"用例必须保持裸数字写法："+text);
+        // 普通导入与矩阵导入两条路径：两个异常裸数都要报行错且不产出记录
+        for(const forMatrix of [false,true]){
+          const r=c.parseCompetitorImport(text,"json",forMatrix,c.defaultState().markets);
+          assert.strictEqual(r.rows.length,0,field+" "+raw+" 不得写入");
+          assert.strictEqual(r.errors.length,1,JSON.stringify(r.errors));
+          assert(label.test(r.errors[0])&&/第 1 行无效/.test(r.errors[0]),JSON.stringify(r.errors));
+        }
+        // 普通导入状态路径：同键覆盖行与新键行都报行错，不新增、不覆盖、不改动已有竞品
+        const s=c.defaultState();
+        c.importCompetitors(s,withRaw("sales","7",{store:"旧店",productId:"OLD1",title:"旧标题",ratingCount:"8"}),"json");
+        const before=JSON.stringify(s.sources.imported.competitors);
+        const pair="["+rawObj(field,raw,{store:"旧店",productId:"OLD1",title:"新标题"})+","+rawObj(field,raw,{store:"新店",productId:"NEW1"})+"\n]";
+        const r=c.importCompetitors(s,pair,"json");
+        assert.strictEqual(r.rows.length,0,field+" "+raw);
+        assert.deepStrictEqual([r.added,r.updated,r.conflicts,r.merged],[0,0,0,0],field+" "+raw);
+        assert.strictEqual(r.skipped,2);
+        assert.strictEqual(r.errors.length,2);
+        assert(r.errors.every(e=>label.test(e)&&/第 \d+ 行无效/.test(e)),JSON.stringify(r.errors));
+        assert.strictEqual(JSON.stringify(s.sources.imported.competitors),before,"异常裸数不得改动已有竞品："+field+" "+raw);
+      }
+      // 合法裸数字 0、1、1.0（及 0.0、1e3、安全整数）仍按原值通过普通与矩阵两条路径
+      for(const [raw,expect] of [[0,0],[1,1],["1.0",1],["0.0",0],["1e3",1000],[String(safe),safe]]){
+        for(const forMatrix of [false,true]){
+          const r=c.parseCompetitorImport(withRaw(field,raw),"json",forMatrix,c.defaultState().markets);
+          assert.strictEqual(r.errors.length,0,field+" "+raw+" 矩阵="+forMatrix+" "+JSON.stringify(r.errors));
+          assert.strictEqual(r.rows.length,1);
+          assert.strictEqual(r.rows[0][field],expect,field+" "+raw);
+        }
+      }
+    }
+    // 合法值写入状态仍正常（新增 1 条）
+    const s=c.defaultState();
+    const ok=c.importCompetitors(s,withRaw("sales","1.0",{productId:"OK1"}),"json");
+    assert.deepStrictEqual([ok.added,ok.skipped,ok.rows[0].sales],[1,0,1]);
+    // 矩阵 UI：异常裸数不写入、原矩阵保留，并提示对应字段的行错
+    const {element,storage}=reviewPage(),input=element("#mxImportText"),button=element("#mxImportBtn");
+    input.value=JSON.stringify([{...comp,title:"矩阵底样"}]);button.onclick();
+    const saved=storage.getItem(key+"-tools");
+    for(const [field,raw,label] of [["sales","1e-500",/销量/],["sales","1.00000000000000001",/销量/],["ratingCount","1e-500",/评分数/],["ratingCount","1.00000000000000001",/评分数/]]){
+      input.value=withRaw(field,raw);button.onclick();
+      assert.match(element("#mxImportMsg").innerHTML,/未导入，已保留原矩阵[^]*第 1 行无效/);
+      assert.match(element("#mxImportMsg").innerHTML,label);
+      assert.strictEqual(storage.getItem(key+"-tools"),saved,field+" "+raw+" 不得改写已保存矩阵");
+    }
+  });
+  t("A26 复验 无 context.source 的旧浏览器回退扫描仍保留裸数字原文",()=>{
+    const realParse=JSON.parse,rawObj=(field,raw,base)=>{const o={...comp,...(base||{})};delete o[field];return JSON.stringify(o).slice(0,-1)+","+JSON.stringify(field)+":"+raw+"}"};
+    const withRaw=(field,raw,base)=>"["+rawObj(field,raw,base)+"]";
+    // 模拟旧引擎：reviver 只收到 key、value 两个参数，第三参恒为 undefined
+    JSON.parse=function(text,reviver){return typeof reviver==="function"?realParse(text,function(k,v){return reviver(k,v,undefined)}):realParse(text)};
+    try{
+      for(const field of ["sales","ratingCount"]){
+        const label=field==="sales"?/销量/:/评分数/;
+        for(const raw of ["1e-500","1.00000000000000001"]){
+          for(const forMatrix of [false,true]){
+            const r=c.parseCompetitorImport(withRaw(field,raw),"json",forMatrix,c.defaultState().markets);
+            assert.strictEqual(r.rows.length,0,"回退 "+field+" "+raw+" 矩阵="+forMatrix);
+            assert(r.errors.length===1&&label.test(r.errors[0])&&/第 1 行无效/.test(r.errors[0]),JSON.stringify(r.errors));
+          }
+        }
+        for(const [raw,expect] of [[0,0],[1,1],["1.0",1],[String(9007199254740991),9007199254740991]]){
+          const r=c.parseCompetitorImport(withRaw(field,raw),"json",false,c.defaultState().markets);
+          assert.strictEqual(r.errors.length,0,field+" "+raw+" "+JSON.stringify(r.errors));
+          assert.strictEqual(r.rows.length,1);assert.strictEqual(r.rows[0][field],expect);
+        }
+      }
+      // 非业务数字、带转义引号与冒号的字符串、别名键各自按原语义处理，不被回退扫描误改
+      const mixed='[{"market":"us","store":"店","productId":"M1","title":"含 \\"sales\\":1e-500 文本","price":12,"sales":3,"rating":4.5,"ratingCount":2,"weightKg":0.5,"source":"手工","captureTime":"2026-12-27","notes":"x","extra":{"num":1e-500}}]';
+      const ok=c.parseCompetitorImport(mixed,"json",false,c.defaultState().markets);
+      assert.strictEqual(ok.errors.length,0,JSON.stringify(ok.errors));assert.strictEqual(ok.rows.length,1);
+      assert.strictEqual(ok.rows[0].title,'含 "sales":1e-500 文本');assert.strictEqual(ok.rows[0].weightKg,0.5);
+      assert.strictEqual(ok.rows[0].sales,3);
+      const alias=c.parseCompetitorImport('[{"market":"us","store":"店","productId":"A1","title":"别名","price":12,"销量":1e-500,"rating":4.5,"评分数":2,"weightKg":0.5,"source":"手工","captureTime":"2026-12-27"}]',"json",false,c.defaultState().markets);
+      assert.strictEqual(alias.rows.length,0);assert.match(alias.errors[0],/销量/);
+      const top=c.parseCompetitorImport(JSON.stringify({markets:c.defaultState().markets.slice(0,1),competitors:[comp]}),"json",false,c.defaultState().markets);
+      assert.strictEqual(top.errors.length,0,JSON.stringify(top.errors));assert.strictEqual(top.rows.length,1);
+      // 普通导入入口走同一回退路径：合法行照常入库、异常裸数行不写入
+      const s=c.defaultState();
+      const imported=c.importCompetitors(s,withRaw("ratingCount","1.00000000000000001",{productId:"FB1"}),"json");
+      assert.deepStrictEqual([imported.added,imported.skipped,s.sources.imported.competitors.length],[0,1,0]);
+    }finally{JSON.parse=realParse}
+  });
 console.log("TOTAL PASS "+pass);if(process.exitCode)process.exit(process.exitCode);
