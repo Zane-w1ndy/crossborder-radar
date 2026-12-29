@@ -1,5 +1,432 @@
 # HANDOFF
 
+## v4.2 第二轮验收 · 2026-12-29
+
+### 当前进度
+
+已在同一工作区复核压力测试和清仓计划。修正两个接口对显式未定义参数的处理，并修正清仓读取原型继承值的问题。省略整个参数时继续支持默认运行，字段缺省才应用本功能的默认值。窗口字段交由原有预测接口校验。这样既兼容无参调用，又能报告调用方显式传入的无效配置。
+
+两项功能均通过 `profitBasis` 计算单件利润。它也是 `calculateProfit` 的内部校验与计算入口。清仓在乘完库存后才对总利润取分，避免累计单件显示舍入。压力测试按原始汇率方向施加百分比。美国演示市场按人民币兑换当地币报价，报价上升会降低同价商品折回的人民币收入。未改变既有换汇方向。
+
+### 已改文件清单
+
+- `dist/index.html` 只给缺省参数提供默认值，清仓与压力测试统一按自有属性读取选项。
+- `tests/run.js` 第二轮仅追加 ST25、CL29、CL30，累计新增 70 项。
+- `README.md` 更新输入约定、实跑总数和分类数。
+- `VERSIONS.md` 记录第二轮复现和修复。
+- `THIRD_PARTY_NOTICES.md` 记录第二轮独立实现。
+- `HANDOFF.md` 补充本五节、逐项断言及源文件行号，下方首轮记录保留当时的结果。
+
+### 验证结果与真实输出
+
+修复前的三项定向测试分别输出以下失败行。
+
+```text
+FAIL ST25 省略选项使用默认值而显式非对象报错
+FAIL CL29 显式未定义的清仓选项拒绝
+FAIL CL30 只读取自有参数与自有库存
+```
+
+修复后运行 `node tests/run.js`，末行统计由命令包装器按实际 PASS、FAIL 前缀及退出码计算。
+
+```text
+PASS ST25 省略选项使用默认值而显式非对象报错
+PASS CL29 显式未定义的清仓选项拒绝
+PASS CL30 只读取自有参数与自有库存
+TOTAL PASS 520
+exit=0 failures=0 baseline=450 new=70
+```
+
+与 `git show HEAD:tests/run.js` 统一换行后，原正文及最终计数与退出代码逐字相同。对新增区逐项检查了直接断言、共享断言助手及固定数据。ST01 和 CL11 在固定数字之外另与既有接口交叉核对。ST20 与 CL26 以深冻结、输入副本和重复结果验证只读与确定性。自动筛查用于辅助查找常量断言、同值自比、空测试与复制的公式，未发现恒真断言。
+
+```text
+original prefix same true counter/footer same true
+added lines 383 new test names match run 70 true
+constant or self-comparison candidates 0
+new business function definitions 0
+new numerical formula helpers 0
+empty test candidates 0
+```
+
+#### 压力测试的 25 条回归
+
+| 测试名 | 断言要点 |
+| --- | --- |
+| ST01 零冲击逐行对照四件演示商品 | 按 au、ca、gb、us 核对两侧净利 246.17、162.55、247.11、501.42，差值全为 0，并与定价矩阵交叉核对 |
+| ST02 零冲击合计和最差商品空值 | 4 件全算，跳过 0，两侧合计 1157.25，变化为 0，最差项为空 |
+| ST03 美国汇率上调10% | 收入 582.08，净利 454.20，净利率 78.03%，下降 47.22 和 0.28 个百分点 |
+| ST04 美国采购上调10% | 收入 640.29，净利 499.62，净利率 78.03%，下降 1.80 和 0.28 个百分点 |
+| ST05 美国两项物流上调10% | 基础费与每公斤费同步变化后净利 495.74，净利率 77.42%，下降 5.68 |
+| ST06 美国佣金相对上调10% | 净利 495.02，净利率 77.31%，下降 6.40 和 1 个百分点 |
+| ST07 美国四项组合冲击 | 收入 582.08，净利 441.42，净利率 75.83%，下降 60 和 2.48 个百分点 |
+| ST08 反向汇率上升增加人民币收入 | 反向报价上调后收入 200→220，净利 130→148，标记 improved |
+| ST09 四参数上下限可计算 | 四个字段各取 −90、500，均有 ok 行，所有派生数值有限 |
+| ST10 拒绝越界冲击 | 四个字段各取 −91、501，逐项报错并清空报告 |
+| ST11 拒绝非数字及非有限冲击 | 分别拒绝数字文本、空值、未定义值、非有限数和布尔值 |
+| ST12 拒绝非对象与未知选项 | 拒绝空值、数组、布尔、字符串、日期对象与 extra 键 |
+| ST13 缺成本仅跳过该商品 | 仅跳过美国商品，剩 3 件合计 655.83，原因含采购价，输出中无非有限值 |
+| ST14 缺市场汇率售价均有跳过原因 | 缺市场、汇率为零、缺售价均无可计算行，保留 A 的原因且最差项为空 |
+| ST15 佣金恰达100%与越界隔离 | 佣金达到 100% 时净利 −50，标记 loss_new，超过上限后跳过 |
+| ST16 保本转亏损与亏损加深 | B 从 −10 降至 −20，A 从 0 降至 −9，新增亏损 1，合计下降 19 |
+| ST17 全部改善不选最差商品 | 降成本后净利增加 5，标记 improved，最差项为空 |
+| ST18 按降幅市场及商品ID排序 | 期望顺序 B、Y、A、Z，4 件净利下降，合计 −21，最差 B |
+| ST19 超大金额与百分数越界隔离 | 极小售价或极端汇率都跳过，明确范围原因，数值与文本无非有限值 |
+| ST20 冻结输入与重复计算 | 深度冻结状态与选项，比较副本和两次完整结果，必须有 1 行且数值有限 |
+| ST21 CSV固定15列和公式防护 | 表头及明细均 15 列，五类危险文本加前导单引号，数值 −5 保持数值语义 |
+| ST22 Markdown转义与列宽固定 | 压平换行，转义竖线、方括号和尖括号，表格 3 行且每行 15 列 |
+| ST23 切换来源隔离同ID商品 | 仅使用已导入来源的同 ID 商品，1 行，冲击后净利 57 |
+| ST24 佣金精确值略超100%也须跳过 | 原佣金率 0.33333333333333337 上调 200%，计算 0 件、跳过 1 件并提示佣金 |
+| ST25 省略选项使用默认值而显式非对象报错 | 省略整个选项时基线净利 40，显式传入 undefined 时返回对象类型错误 |
+
+#### 清仓计划的 30 条回归
+
+| 测试名 | 断言要点 |
+| --- | --- |
+| CL01 未填与零库存均排除 | 缺库存与库存 0 均为 NO_STOCK，库存及推荐合计为 0 |
+| CL02 覆盖恰为目标天数 | 14 天覆盖等于目标，NO_OVERSTOCK 保留 14 天 |
+| CL03 多一天超储且最低折扣达标 | 默认 14 天、30%、弹性 1.5，覆盖 15 天时推荐 10%，14 天清完，净利 465 |
+| CL04 零弹性所有档均超期 | 四档均需 15 天，无推荐，原因 NO_FEASIBLE_DISCOUNT 和 NO_CLEAR_WITHIN_TARGET |
+| CL05 多档可行选最小折扣 | 四档天数 18、16、14、13，后两档可行，选 20%，单件 22，整批 396，基线 720 |
+| CL06 美国演示商品整批换汇后取分 | 美国商品四档天数 20、18、16、14，整批净利 100284.89、88759.71、77234.53、65709.35，选 30% |
+| CL07 清完但亏损不推荐 | 达标档单件 −1，盈利及可行均为否，无推荐，NO_PROFITABLE_SCENARIO |
+| CL08 达标保本也不算盈利 | 达标档单件 0，盈利为否，无推荐 |
+| CL09 清不完优先于亏损原因 | 最高折扣需 69 天且亏损，优先 NO_CLEAR_WITHIN_TARGET |
+| CL10 零分折后价保留无效档 | 折后价为 0，价格无效，利润为空，虽达标仍无推荐，并给出正售价错误 |
+| CL11 折后半分进位与促销一致 | 售价 10.05 降价 10% 得 9.05，单件 8.15，整批 122.18，并交叉核对促销模拟 |
+| CL12 折扣上限去重裁剪与升序 | 上限 1、10、15、20、90 对照五组固定档位，边界不重复 |
+| CL13 覆盖天数先判定再显示两位 | 日销 300、库存 4201，显示覆盖 14 天，仍为超储，基线需 15 天 |
+| CL14 分数日销与清仓整日边界 | 日销三分之一，10% 档恰需 10 天，另一组覆盖 14.48 天 |
+| CL15 缺样本和非正预测不借商品销量 | 无样本、仅两日、零值与负预测均为 SALES_INSUFFICIENT |
+| CL16 预测窗口截止与最少样本 | 短窗口、提高样本数和提前截止均排除，截止 2026-12-22 时日销 1，推荐 20% |
+| CL17 成本售价或汇率缺失 | 缺采购价、售价或汇率均为 MISSING_COST_OR_PRICE，所有数值有限 |
+| CL18 超储排序与推荐汇总范围 | 排序 B、A、Z，3 件超储、2 件有推荐、1 件无解，库存 52，推荐净利 930，基线 2080 |
+| CL19 天数上下界与拒绝非法天数 | 接受 1 和 180，拒绝 0、181、小数、字符串及空值 |
+| CL20 拒绝非法折扣上限 | 拒绝 0、91、小数、字符串、空值和非有限上限 |
+| CL21 弹性上界与非法类型 | 拒绝负数、超过 10、布尔、字符串、非有限数和空值，弹性 10 时恰好 14 天 |
+| CL22 拒绝非安全整数库存 | 负数、小数、文本、布尔、非有限和超过安全整数上限的库存均报错 |
+| CL23 拒绝非法库存映射与未知商品 | 拒绝非对象库存、数组和当前来源不存在的 B，即使 B 库存为 0 |
+| CL24 拒绝非法预测参数与额外键 | 拒绝 0 天、最少样本 2、无效闰日、额外商品键、空值和数组 |
+| CL25 极大库存金额或天数越界 | 最大安全整数库存分别触发金额与天数越界，CALCULATION_RANGE，报告无非有限数 |
+| CL26 冻结库存选项与确定性 | 深度冻结状态、选项及库存映射，两次报告一致，输入与副本一致 |
+| CL27 CSV每档17列推荐标记与防注入 | 表头和四档共 5 行，每行 17 列，四类公式前缀被保护，只有 20% 档标记推荐 |
+| CL28 Markdown情景及排除文本转义 | 表格 6 行、每行 17 列，情景名与排除商品名均转义且换行压平 |
+| CL29 显式未定义的清仓选项拒绝 | 省略参数时 NO_STOCK，显式 undefined 的选项对象和四个清仓字段均拒绝 |
+| CL30 只读取自有参数与自有库存 | 忽略继承的清仓参数和库存，保留默认值，只读取自有 A 库存 18，推荐 20% |
+
+#### 面板与复制的 15 条回归
+
+| 测试名 | 断言要点 |
+| --- | --- |
+| V42-UI01 导航大屏与窄屏滚动容器 | 两处入口、来源标识和滚动容器存在，32 个控件 ID 唯一 |
+| V42-UI02 商品名和库存属性转义 | 两张表和库存属性均转义尖括号、双引号及连接符，不能出现原始图片标签 |
+| V42-UI03 运行压力测试与亏损高亮 | 采购上调 100% 出现 loss_new 高亮，变化 −50，CSV 冲击后净利 −10 |
+| V42-UI04 共享库存与推荐档实时更新 | 补货录入 18 对应推荐 20%，清仓改为 15 对应 10%，弹性 0 提示超期 |
+| V42-UI05 空商品不输出历史报告 | 两面板空态无卡片、无历史报告，三个导出按钮禁用且无下载 |
+| V42-UI06 压力参数报错清空并恢复 | 汇率 501 清屏并报错，恢复 10 后可导出且出现净利下降 |
+| V42-UI07 清仓非法目标和非法库存禁用导出 | 目标 0 或库存 −1 时清空报告并禁用导出，无下载 |
+| V42-UI08 两种复制和下载一致且不写存储 | 两种复制与预览一致，下载名称及正文一致，存储写入次数不增加 |
+| V42-UI09 来源切换清库存及两个报告 | 切到已导入清空两份报告，切回演示库存 18 不恢复，无下载 |
+| V42-UI10 删除最后商品清两面板 | 删除最后商品后两表出现暂无，报告清空，无下载 |
+| V42-UI11 无样本与缺成本分面板提示 | 压力面板显示缺采购价，清仓提示至少 3 个有效日期，清仓导出禁用 |
+| V42-UI12 压力复制迟到成功不覆盖提示 | 来源切回后的迟到成功不覆盖提示，选中 0 次，预览保持关闭，正文完整 |
+| V42-UI13 压力跨格式仅最新复制可回退 | 旧 CSV 请求回退 0 次，新 Markdown 请求回退 1 次并完整选中 |
+| V42-UI14 清仓库存改回拒绝迟到回退 | 库存改动后恢复，旧请求失败不选中、不展开、不改提示，正文完整 |
+| V42-UI15 清仓参数改回拒绝迟到回退 | 目标天数改动后恢复，旧请求失败不选中、不展开、不改提示，正文完整 |
+
+#### 实现核对
+
+下列是修复后 `git grep -n -E '.' -- dist/index.html` 按行号筛选的结果，省略统一文件名前缀。行号以当前工作区为准。
+
+#### 公共计算与导出
+
+```text
+16:function esc(x){return String(x==null?"":x).replace(/[&<>'"]/g,function(c){return{"&":"&amp;","<":"&lt;",">":"&gt;","'":"&#39;",'"':"&quot;"}[c]})}
+17:function finite(x){return typeof x==="number"&&Number.isFinite(x)} function present(x){return finite(x)||(typeof x==="string"&&x.trim()!==""&&finite(Number(x)))}
+598:  if(!present(x.price)||x.price<=0)return{ok:false,errorCode:"invalid_price",message:"售价 P 必须大于 0"};
+607:  var fixed=decimalUnits([x.purchasePrice,m.exchangeRate,m.baseShipping,x.weightKg,m.perKgFee,x.price,m.commissionRate]);
+631:function calculateProfit(x){return profitSummary(profitBasis(x))}
+681:  if(/^[=+\-@]/.test(stripped)||/^[\t\r\n]/.test(s))s="'"+s;
+684:function toCsv(rows){return"\ufeff"+rows.map(function(r){return r.map(csvSafeCell).join(",")}).join("\r\n")}
+1694:  var text=String(value??"").replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]+/g," ").trim();
+1695:  return text?text.replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;")
+1696:    .replace(/[\\|~`*_[\]{}()#!+^$:=.-]/g,"\\$&"):"数据不足"
+2338:function finiteDecisionValues(value){return typeof value==="number"?Number.isFinite(value):value&&typeof value==="object"?Object.values(value).every(finiteDecisionValues):true}
+2640:  var money=cnyFraction(n,d,m);
+2641:  return money.n<0n?-ratioCents(-money.n,money.d):ratioCents(money.n,money.d)
+2651:function reportOptions(x){return record(x)&&Object.prototype.toString.call(x)==="[object Object]"}
+2653:function reportOption(options,key,fallback){return Object.hasOwn(options,key)?options[key]:fallback}
+2656:    "| "+(i===1?row:row.map(x=>markdownText(x==null||x===""?"—":x))).join(" | ")+" |").join("\n")
+2857:Object.assign(root.__ecCore,{runStressTest,planClearance});
+```
+
+#### 压力测试的输入、冲击、跳过、分类与排序
+
+```text
+2659:var STRESS_KEYS=["fxPct","costPct","logisticsPct","commissionPct"];
+2663:  var numerator=base*(100n*f.unit+change);
+2665:  if(upperBound!==undefined&&numerator>upperBound*100n*f.unit*f.unit)return null;
+2666:  var result=decimalNumber(numerator,2*f.places+2);
+2670:  var basis=profitBasis({...p,market:m},shock);
+2677:function runStressTest(state,options){
+2678:  if(arguments.length<2)options={};
+2679:  if(!reportOptions(options))return decisionFailure(["压力测试选项必须是对象"]);
+2681:  if(Reflect.ownKeys(options).some(k=>!STRESS_KEYS.includes(k)))errors.push("存在不支持的压力测试选项");
+2683:    var value=reportOption(options,k,0);
+2684:    if(!finite(value)||value< -90||value>500)errors.push(k+" 须为 -90 至 500 的有限数字");
+2690:    var identity=reportIdentity(p,m),issues=profitMissingReasons(p,m);
+2691:    function skip(reason){skipped.push({...identity,status:"unavailable",reason})}
+2695:    var nextMarket={...m,exchangeRate:shockedValue(m.exchangeRate,changes.fxPct),
+2696:      baseShipping:shockedValue(m.baseShipping,changes.logisticsPct),perKgFee:shockedValue(m.perKgFee,changes.logisticsPct),
+2697:      commissionRate:shockedValue(m.commissionRate,changes.commissionPct,1n)};
+2698:    var nextProduct={...p,purchasePrice:shockedValue(p.purchasePrice,changes.costPct)};
+2699:    if(nextMarket.commissionRate===null){skip("冲击后佣金率超出 [0,1] 或计算范围");continue}
+2703:    var base=stressAmounts(p,m,false),after=stressAmounts(nextProduct,nextMarket,true);
+2705:    var delta=after.profit-base.profit,profitDeltaCny=reportAmount(delta),marginDeltaPp=r2(after.margin-base.margin)+0;
+2706:    if(profitDeltaCny===null||!finite(marginDeltaPp)){skip("利润或净利率变动超出计算范围");continue}
+2707:    var flag=delta===0n?"unchanged":delta>0n?"improved":after.profit>=0n?"worsened":base.profit>=0n?"loss_new":"loss_deepen";
+2713:  rows.sort((a,b)=>a.profitDeltaCny-b.profitDeltaCny||reportIdOrder(a.marketId,b.marketId)||reportIdOrder(a.productId,b.productId));
+2718:    worstProduct:rows[0]?.profitDeltaCny<0?rows[0]:null,warnings};
+2722:  if(!finiteDecisionValues(report))return decisionFailure(["压力测试结果超出计算范围"]);
+2726:  report.csv=toCsv([headers,...lines]);
+2730:    reportTable(headers,lines)].join("\n");
+```
+
+#### 清仓的销量、价格、选项、推荐与汇总
+
+```text
+2736:  var salesN=monthly*(scale+elasticity*BigInt(discountPct)),salesD=30n*unit*scale;
+2737:  var days=(BigInt(stock)*salesD+salesN-1n)/salesN;
+2738:  if(days>9007199254740991n)return {error:"清仓天数超出安全整数范围"};
+2739:  var promoPrice=campaignPrice(p.price,discountPct,0),basis=profitBasis({...p,price:promoPrice,market:m});
+2741:    clearsWithinTarget:days<=BigInt(targetDays),profitable:false,feasible:false,priceValid:basis.ok,reason:""};
+2744:    scenario.reason="折后售价不足最小正分币 0.01，"+basis.message;
+2747:  var total=cnyCents(basis.profit*BigInt(stock),basis.scale,m);
+2751:  scenario.profitable=basis.profit>0n;
+2752:  scenario.feasible=scenario.clearsWithinTarget&&scenario.profitable;
+2755:function planClearance(state,options){
+2756:  if(arguments.length<2)options={};
+2757:  if(!reportOptions(options))return decisionFailure(["清仓选项必须是对象"]);
+2759:  var forecastKeys=["days","minSamples","endDate"],allowed=["stockByProduct","targetDays","maxDiscountPct","elasticity",...forecastKeys];
+2760:  if(Reflect.ownKeys(options).some(k=>!allowed.includes(k)))errors.push("存在不支持的清仓选项");
+2761:  var stockByProduct=reportOption(options,"stockByProduct",{}),targetDays=reportOption(options,"targetDays",14);
+2762:  var maxDiscountPct=reportOption(options,"maxDiscountPct",30),elasticity=reportOption(options,"elasticity",1.5);
+2763:  if(!Number.isSafeInteger(targetDays)||targetDays<1||targetDays>180)errors.push("目标天数 targetDays 必须是 1 至 180 的整数");
+2764:  if(!Number.isSafeInteger(maxDiscountPct)||maxDiscountPct<1||maxDiscountPct>90)errors.push("最高折扣 maxDiscountPct 必须是 1 至 90 的整数");
+2765:  if(!finite(elasticity)||elasticity<0||elasticity>10)errors.push("销量弹性 elasticity 必须是 0 至 10 的有限数字");
+2767:  if(!reportOptions(stockByProduct))errors.push("库存 stockByProduct 必须是商品ID到非负整数的映射");
+2769:    if(!ids.has(id))errors.push("库存引用了当前来源不存在的商品 "+String(id));
+2770:    else if(!Number.isSafeInteger(stockByProduct[id])||stockByProduct[id]<0)errors.push("商品 "+id+" 的库存必须是非负安全整数")
+2773:  var forecast=forecastSnapshots(state,Object.fromEntries(forecastKeys.filter(k=>Object.hasOwn(options,k)).map(k=>[k,options[k]])),ctx);
+2775:  var sales=new Map(forecast.rows.filter(r=>r.metric==="sales").map(r=>[r.productId,r]));
+2776:  var discounts=Array.from(new Set([0,10,20,maxDiscountPct])).filter(d=>d<=maxDiscountPct).sort((a,b)=>a-b);
+2779:    var identity=reportIdentity(p,m),stock=Object.hasOwn(stockByProduct,p.id)?stockByProduct[p.id]:0,f=sales.get(p.id);
+2781:    if(!stock){exclude("NO_STOCK","未填库存或库存为零");continue}
+2782:    if(f?.status!=="ok"||!finite(f.predictionValue)||f.predictionValue<=0){
+2783:      exclude("SALES_INSUFFICIENT","需要至少 "+forecast.minSamples+" 个有效日期且销量预测须为正");continue
+2785:    var dailySales=f.predictionValue/30,fixed=decimalUnits([f.predictionValue,elasticity]),[monthly,el]=fixed.values;
+2786:    var coverN=BigInt(stock)*30n*fixed.unit,daysOfCover=roundRatio2(coverN,monthly);
+2788:    if(coverN<=monthly*BigInt(targetDays)){exclude("NO_OVERSTOCK","现有库存可在目标天数内售完",{daysOfCover});continue}
+2790:    if(issues.length){exclude("MISSING_COST_OR_PRICE",issues.join("；"));continue}
+2791:    if(p.price>MAX_SAFE_PRICE){exclude("CALCULATION_RANGE","售价超出计算范围");continue}
+2796:    var scenarios=results.map(x=>x.scenario),baselineScenario=scenarios[0];
+2797:    if(!baselineScenario.priceValid){exclude("INVALID_PRICE",baselineScenario.reason);continue}
+2798:    var choice=results.find(x=>x.scenario.feasible),recommended=choice?.scenario??null;
+2799:    var reasonCode=recommended?"":!scenarios.some(x=>x.clearsWithinTarget)?"NO_CLEAR_WITHIN_TARGET":"NO_PROFITABLE_SCENARIO";
+2801:      reason:recommended?"":"NO_FEASIBLE_DISCOUNT",reasonCode});
+2802:    stockSum+=BigInt(stock);baseSum+=results[0].total;if(choice)recommendedSum+=choice.total
+2804:  rows.sort((a,b)=>b.daysOfCover-a.daysOfCover||reportIdOrder(a.productId,b.productId));
+2808:    totalRecommendedProfitCny:reportAmount(recommendedSum),totalBaselineProfitCny:reportAmount(baseSum),warnings};
+2815:  if(!finiteDecisionValues(report))return decisionFailure(["清仓结果超出计算范围"]);
+2820:    x===row.recommended?"是":"否",x.reason||row.reasonCode]);
+2821:  report.csv=toCsv([headers,...lines]);
+2825:    ...warnings.map(markdownText),"",reportTable(headers,lines)];
+2828:    excluded.forEach(x=>md.push("- "+[x.productId,x.name,x.reason,x.message].map(markdownText).join(" · ")))
+```
+
+#### 面板、来源切换、转义、空态、错误态和迟到保护
+
+```text
+2954:  renderStressTest();renderClearanceStocks();renderClearance();
+3596:  function current(){return markdownCopyRequests.get(field)===request&&(!fresh||fresh())&&read()===text}
+3599:    if(current())toast(message)
+3601:    if(!current())return;
+3988:  return '<div class="tablewrap"><table class="table"><thead><tr>'+headers.map(h=>'<th scope="col">'+esc(h)+'</th>').join("")+'</tr></thead><tbody>'+
+3989:    rows.map((row,i)=>(tones[i]?'<tr class="'+esc(tones[i])+'">':'<tr>')+row.map(cell=>'<td>'+esc(cell)+'</td>').join("")+'</tr>').join("")+'</tbody></table></div>'
+4058:  if(restockBucket!==b()){restockBucket=b();restockStocks=Object.create(null)}
+4143:  var version=decisionRevisions[panel],request=++decisionCopyRequests[panel];
+4144:  return copyMarkdown(read,preview,field,message,function(){return decisionRevisions[panel]===version&&decisionCopyRequests[panel]===request})
+4207:  for(var suffix of ["Csv","CsvCopy","MarkdownCopy"])$("#"+prefix+suffix).disabled=!r.ok||!r.rows.length
+4213:  $("#"+id+"Csv").onclick=function(){var r=get();if(r.ok&&r.rows.length)download("crossborder-"+id+".csv",r.csv,"text/csv;charset=utf-8")};
+4214:  $("#"+id+"CsvCopy").onclick=function(){return copyDecisionReport(()=>read("csv"),"#"+id+"CsvPreview","#"+id+"CsvText","CSV已复制",key)};
+4215:  $("#"+id+"MarkdownCopy").onclick=function(){return copyDecisionReport(()=>read("markdown"),"#"+id+"MarkdownPreview","#"+id+"Markdown","Markdown已复制",key)}
+4231:  return planClearance(state,{stockByProduct:stockInputs(),targetDays:parseDecimalNumber($("#clearanceTargetDays").value),
+4244:  decisionRevisions[prefix]++;
+4248:  notice.textContent=r.ok?[r.message,...r.warnings].join("；"):r.errors.join("；");
+4250:    '<div class="card metric"><div class="label">'+esc(title)+'</div><div class="value">'+esc(value)+'</div></div>').join(""):"";
+4251:  $("#"+prefix+"Table").innerHTML=!r.ok?'<div class="notice warn">'+esc(r.message)+'</div>':table||emptyStateHtml(empty);
+4252:  v41ReportFields(prefix,hasRows?r:{ok:false,rows:[],csv:"",markdown:""});
+4253:  if(!hasRows){$("#"+prefix+"CsvPreview").open=false;$("#"+prefix+"MarkdownPreview").open=false}
+4255:function renderStressTest(){
+4260:    var labels={loss_new:"新增亏损",loss_deepen:"亏损扩大",improved:"净利上升",worsened:"净利下降",unchanged:"持平"};
+4268:    if(r.skipped.length)table+='<h2>无法计算</h2>'+decisionTable(["状态","商品 / ID","市场","原因"],
+4273:function renderClearance(){
+4280:      var verdict=row.recommended?"推荐降价 "+row.recommended.discountPct+"%":row.reasonCode==="NO_CLEAR_WITHIN_TARGET"?"最高折扣仍超期":"达标档无有效盈利价";
+4292:      table+='<h2>折扣档位对比</h2>'+decisionTable(["状态","商品 / ID","降价幅度","当地售价","清仓天数","单件净利 CNY","总利润 CNY","说明"],choices,tones)
+4308:  $("#nav").insertAdjacentHTML("beforeend",'<button data-view="stress">↘ 压力测试</button><button data-view="clearance">▤ 清仓计划</button>');
+4311:    var inputs=fields.map(([key,label,min,max,step])=>'<label>'+esc(label)+'<input class="select" type="number" id="'+esc(key)+'" min="'+esc(min)+'" max="'+esc(max)+'" step="'+esc(step)+'" required></label>').join("");
+4315:    $("#"+id+"Run").onclick=render;
+4316:    bindReportExports(id,id,read)
+4319:    ["stressFxPct","汇率变动 %",-90,500,"any",0],["stressCostPct","采购价变动 %",-90,500,"any",0],
+4320:    ["stressLogisticsPct","物流费变动 %",-90,500,"any",0],["stressCommissionPct","佣金率变动 %",-90,500,"any",0]
+4323:    ["clearanceTargetDays","目标天数",1,180,1,14],["clearanceMaxDiscountPct","最高降价 %",1,90,1,30],["clearanceElasticity","销量弹性",0,10,"any",1.5]
+4325:  $("#clearanceStockEditor").oninput=e=>changePlanStock(e,false)
+```
+
+### 下一步清单
+
+本轮本地验收已完成。首轮已验证浏览器直开、两种视口及实际 CSV 下载。第二轮只改参数读取，复跑完整 Node 套件和 DOM 模拟。系统原生剪贴板读写未验证。
+
+### 关键约束
+
+- 基线 `0d0ce00`，只做本地修改，不提交、推送或部署。后续继续保留原断言。
+- 保持 UTF-8 单文件离线使用，库存与临时选项不写存档。保留演示数据标识，无真实平台接口。
+
+## v4.2 多因素压力测试与清仓计划 · 2026-12-29
+
+### 当前进度
+
+- 在 `0d0ce00` 基线上完成两项功能、面板、导出、回归和文档。仅修改本地工作区。两个入口均可从侧栏和大屏进入。
+- 决策与理由如下。既有市场有两种汇率方向，直接对原始报价施加百分比才能与利润引擎、定价矩阵一致。美国市场的正向报价上升时，同价折回的人民币收入下降。反向报价上升时，人民币收入增加。
+- 清仓复用补货的临时库存，避免两处库存不一致。清仓将留空视为零，补货保留原有缺失口径。库存覆盖和清仓天数按有理数判定，整批利润在乘完库存后取分。基线汇总含所有可计算超储商品，推荐汇总只含有推荐方案的商品。
+- 需求同时指定无解总原因和细分原因，故用 `reason` 给出 `NO_FEASIBLE_DISCOUNT`，用 `reasonCode` 区分最高降幅仍超期与达标档无有效盈利价。佣金恰达 100% 仅允许在压力情景中求净利，常规利润接口的边界保持原样。
+
+### 已改文件清单
+
+- `dist/index.html` 新增两个只读核心函数，接入面板、共享库存、来源切换和导出。
+- `tests/run.js` 仅新增 67 项独立回归及测试辅助函数。
+- `README.md` 增加参数范围、计算规则、假设和固定示例。
+- `VERSIONS.md` 记录 v4.2 本地验收。
+- `THIRD_PARTY_NOTICES.md` 沿用既有记录，说明独立实现。
+- `HANDOFF.md` 顶部新增本五节，保留历史交接。
+
+### 验证结果与真实输出
+
+初始 `git status --short --branch` 仅显示 `## master...github/main`，`git log -1` 为 `0d0ce00`。Node v22.23.4 基线为 `TOTAL PASS 450`。按 LF 统一换行后与 HEAD 测试文件比较，输出为 `original prefix and final counter intact true`、`added lines 363`。
+
+新增 ST24 曾实测失败。佣金率 0.33333333333333337 上调 200% 时，精确值为 1.00000000000000011。先转换为浮点会错误地允许计算。改为精确比较后 ST15 和 ST24 同时通过。最终运行 `node tests/run.js` 的新增测试名和汇总如下，末行是命令退出码与失败计数。
+
+```text
+PASS ST01 零冲击逐行对照四件演示商品
+PASS ST02 零冲击合计和最差商品空值
+PASS ST03 美国汇率上调10%
+PASS ST04 美国采购上调10%
+PASS ST05 美国两项物流上调10%
+PASS ST06 美国佣金相对上调10%
+PASS ST07 美国四项组合冲击
+PASS ST08 反向汇率上升增加人民币收入
+PASS ST09 四参数上下限可计算
+PASS ST10 拒绝越界冲击
+PASS ST11 拒绝非数字及非有限冲击
+PASS ST12 拒绝非对象与未知选项
+PASS ST13 缺成本仅跳过该商品
+PASS ST14 缺市场汇率售价均有跳过原因
+PASS ST15 佣金恰达100%与越界隔离
+PASS ST16 保本转亏损与亏损加深
+PASS ST17 全部改善不选最差商品
+PASS ST18 按降幅市场及商品ID排序
+PASS ST19 超大金额与百分数越界隔离
+PASS ST20 冻结输入与重复计算
+PASS ST21 CSV固定15列和公式防护
+PASS ST22 Markdown转义与列宽固定
+PASS ST23 切换来源隔离同ID商品
+PASS CL01 未填与零库存均排除
+PASS CL02 覆盖恰为目标天数
+PASS CL03 多一天超储且最低折扣达标
+PASS CL04 零弹性所有档均超期
+PASS CL05 多档可行选最小折扣
+PASS CL06 美国演示商品整批换汇后取分
+PASS CL07 清完但亏损不推荐
+PASS CL08 达标保本也不算盈利
+PASS CL09 清不完优先于亏损原因
+PASS CL10 零分折后价保留无效档
+PASS CL11 折后半分进位与促销一致
+PASS CL12 折扣上限去重裁剪与升序
+PASS CL13 覆盖天数先判定再显示两位
+PASS CL14 分数日销与清仓整日边界
+PASS CL15 缺样本和非正预测不借商品销量
+PASS CL16 预测窗口截止与最少样本
+PASS CL17 成本售价或汇率缺失
+PASS CL18 超储排序与推荐汇总范围
+PASS CL19 天数上下界与拒绝非法天数
+PASS CL20 拒绝非法折扣上限
+PASS CL21 弹性上界与非法类型
+PASS CL22 拒绝非安全整数库存
+PASS CL23 拒绝非法库存映射与未知商品
+PASS CL24 拒绝非法预测参数与额外键
+PASS CL25 极大库存金额或天数越界
+PASS CL26 冻结库存选项与确定性
+PASS CL27 CSV每档17列推荐标记与防注入
+PASS CL28 Markdown情景及排除文本转义
+PASS V42-UI01 导航大屏与窄屏滚动容器
+PASS V42-UI02 商品名和库存属性转义
+PASS V42-UI03 运行压力测试与亏损高亮
+PASS V42-UI04 共享库存与推荐档实时更新
+PASS V42-UI05 空商品不输出历史报告
+PASS V42-UI06 压力参数报错清空并恢复
+PASS V42-UI07 清仓非法目标和非法库存禁用导出
+PASS V42-UI08 两种复制和下载一致且不写存储
+PASS V42-UI09 来源切换清库存及两个报告
+PASS V42-UI10 删除最后商品清两面板
+PASS V42-UI11 无样本与缺成本分面板提示
+PASS V42-UI12 压力复制迟到成功不覆盖提示
+PASS V42-UI13 压力跨格式仅最新复制可回退
+PASS V42-UI14 清仓库存改回拒绝迟到回退
+PASS V42-UI15 清仓参数改回拒绝迟到回退
+PASS ST24 佣金精确值略超100%也须跳过
+TOTAL PASS 517
+exit=0 failures=0
+```
+
+美国演示商品 SKU-DEMO-001 的 Node 实测，列依次为输入、收入 CNY、净利 CNY、净利率百分数、净利差 CNY、百分点差、标记。零冲击时四件商品均可计算，基线与冲击后合计均为 1157.25 CNY，差值为 0，最差商品为 null。
+
+```text
+{} 640.29 501.42 78.31 0 0 unchanged
+{"fxPct":10} 582.08 454.2 78.03 -47.22 -0.28 worsened
+{"costPct":10} 640.29 499.62 78.03 -1.8 -0.28 worsened
+{"logisticsPct":10} 640.29 495.74 77.42 -5.68 -0.89 worsened
+{"commissionPct":10} 640.29 495.02 77.31 -6.4 -1 worsened
+{"fxPct":10,"costPct":10,"logisticsPct":10,"commissionPct":10} 582.08 441.42 75.83 -60 -2.48 worsened
+```
+
+同一商品另设 2026-12-20 至 22 日三条销量快照，每条 300，库存 200 件。默认参数下的实测列为降价百分比、当地售价、单件净利 CNY、清仓天数、整批净利 CNY、可行性。
+
+```text
+[ 0, 89, 501.42, 20, 100284.89, false ]
+[ 10, 80.1, 443.8, 18, 88759.71, false ]
+[ 20, 71.2, 386.17, 16, 77234.53, false ]
+[ 30, 62.3, 328.55, 14, 65709.35, true ]
+```
+
+在隔离的 Chrome 159.0.8154.113 无头会话中直接打开本地文件，验证 1366 和 375 像素视口、演示标识、压力结果和清仓推荐。窄屏的压力表和清仓表分别测得 `[290,916]`、`[290,770]`，分别表示可视宽度与内容宽度。实际下载后统一换行与预览核对。切换来源后，压力 CSV 和清仓 Markdown 长度均为 0，库存输入清空，压力下载按钮禁用。
+
+```text
+stress download 5 lines, BOM true matches preview true
+clearance download 5 lines, BOM true matches preview true
+switch [ 0, 0, true, true ]
+runtime exceptions 0
+profile cleanup true
+```
+
+### 下一步清单
+
+- 本地功能与回归已完成。若后续发布，按届时授权单独处理版本提交及部署。
+- 系统原生剪贴板读写未验证。复制内容、拒绝回退与迟到保护已由 DOM 模拟和独立 Promise 用例覆盖。
+
+### 关键约束
+
+- 不执行本轮禁用的 Git 写操作，不提交、不推送、不部署。保留原断言，继续使用 UTF-8。
+- 单文件可直接打开，保持本地演示与导入来源隔离。无真实平台 API，未引入外部运行依赖。使用新数据源时需要重新输入库存并满足预测样本要求。
+
 ## v4.1 第二轮监督验收 · 2026-12-29
 
 ### 当前进度
