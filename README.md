@@ -1,6 +1,43 @@
-# 跨境雷达 · CommerceOS v4.0
+# 跨境雷达 · CommerceOS v4.1
 
 离线单文件跨境电商决策工作台。`dist/index.html` 内联 CSS/JS，可直接双击打开，无外部依赖。数据保存在 localStorage，页面显示当前数据来源和更新时间。浏览器禁止访问存储时会提示内存模式，关闭页面前请导出 JSON。
+
+## v4.1 促销模拟与多市场定价矩阵
+
+新增侧栏与数据大屏入口「促销模拟」「定价矩阵」。两个面板支持参数、结果卡片、情景表、安全CSV下载/复制和Markdown复制，空数据或非法输入立即清除旧报告并禁用导出；动态用户字段通过esc和既有decisionTable，表格沿用横向滚动容器。复制沿用面板修订号与请求序号，来源或参数改回原值仍使旧请求失效。数据仍为本地演示/导入数据，未接入真实平台API。
+
+### simulatePromotion(state, marketId, productId, options)
+
+挂在window.__ecCore。discountPct必填，严格接受1至95的有限数字；durationDays必填，1至90的数字整数。adSpend默认0，严格数字范围[0,1e9]；elasticity默认1.5，严格数字范围[0,10]，0表示无销量增量。数字字符串、null、非有限值、非法范围及未知选项均拒绝，返回ok:false、errors与空rows/csv/markdown。缺市场、商品、成本、正售价、汇率或至少3日的正销量预测均给明确原因。
+
+- 促销价直接复用campaignPrice，现价乘折后比例后按十进制精确舍入到分；折后不足0.01时拒绝。
+- 决策与理由：沿用allocateBudget的forecastSnapshots日均口径，dailyBaseline=下一自然日近30天销量预测值/30。baselineUnits=ceil(日均×天数)，promoUnits=ceil(日均×天数×(1+elasticity×discountPct/100))；两者均按整件向上取整，弹性为0时销量完全相同。整数有理数完成乘法与取整，不从显示值反推。
+- 采购、物流、平台佣金和单件精确利润复用profitBasis。整场金额在精确单件金额乘件数后统一舍入到分，分项单独显示时可能出现尾差；广告费及所有促销输出金额均为所选市场当地币，不额外折CNY。
+- baselineProfit为同天数、不促销、无广告的利润；promoProfit包含广告费；incrementalProfit为两种精确利润之差再舍入。roi=精确incrementalProfit/adSpend，为倍数，广告费0时null。
+- breakEvenAdSpend以无广告促销利润减基线利润求得，向下取分；差额为负时null，表示不存在能使增量保本的非负广告费。该边界衡量增量利润，不以整场总利润代替增量。verdict按未舍入增量利润判断值得投放/保本/不建议，全部派生数字检查有限性，件数超安全整数则明确失败。
+- 返回promoPrice、dailyBaseline、baselineUnits、promoUnits、revenue、procurementCost、shippingCost、commissionCost、totalCost、promoProfit、baselineProfit、incrementalProfit、roi、breakEvenAdSpend、verdict、warnings、基线/促销rows和安全导出；确定、只读，不写state。
+
+固定样例：现价100、采购50、佣金10%、汇率1、物流0、三日近30天销量均30；折扣10%、10天、弹性10、广告100，得到促销价90、基线10件、促销20件、收入1800、总成本1280、促销利润520、基线利润400、增量120、ROI=1.2、增量保本广告费220。广告费219.99/220/220.01分别对应增量0.01/0/-0.01。
+
+### buildPricingMatrix(state, productId, options)
+
+挂在window.__ecCore。当前来源商品ID须唯一；商品显式币种须与原市场配置匹配，错配时返回明确错误与空报告；options仅接受targetMarginPct，默认20，严格数字区间[0,100)。对state.markets全部市场逐行复用profitBasis、calculateProfit、competitorPriceBands及buildPricingAdvice；同币种竞品只归属自身市场，缺项保留null和原因。
+
+- 决策与理由：同一商品只有原市场售价，因此先按既有双向汇率将原价还原CNY，再换算到目标市场并舍入到分；原市场保留原价。采购价始终为CNY，目标市场采用自己的物流及佣金配置，所有情景以浅副本传入既有函数，不改原市场或商品。
+- 每行包含marketId、market、currency、exchangeRate及exchangeDirection、costCny（采购加物流，不含佣金）、priceLocal、priceCny、netProfitCny、netMarginPct、competitorSamples、bandLocal、adviceLow/High、position、status、reasons和warnings。汇率字段保留原配置及其方向；成本/利润统一CNY，竞品价格带与建议区间始终为该行当地币。
+- status为可定价/数据不足/缺汇率/缺成本。可定价表示成本利润可计算；建议区间仍可能不可行，此时端点null并给原因。无竞品仍可参考成本目标区间并警示，不伪造样本。缺原市场汇率时不把原价当成别的市场币种。
+- 排序使用未舍入的精确利润率降序，完全同值按marketId升序；显示百分数同为40也不会掩盖真实高低，缺值排末尾。summary包含marketCount、priceableCount和bestMarketId；没有有效利润市场时最优为null。亏损市场保留负值。
+- CSV通过toCsv/csvSafeCell，Markdown通过markdownText处理竖线、方括号、HTML和换行；所有派生数值有限性检查，确定、只读。
+
+### Plus r10修复与兼容
+
+- 安全百分数统一由safePercent转换后校验。行动清单与市场对比遇百分数溢出返回明确计算范围错误和空导出；通用报告、穿透报告、评分证据及利润敏感度同步封闭同类导出路径，缺失百分数明确说明。
+- competitorPriceBands增加exact分位数，分子/分母为十进制整数字符串；区间取分、价格位置及保本底线比较直接使用精确值，最后才转Number展示。样例[75,75.00000000000001,75.00000000000001]的精确P25为75.000000000000005，下限75.01大于上限75，因此不可执行。
+- 理论保本价与理论目标价允许0；可执行建议下限至少0.01，无竞品且目标0时区间为[0.01,0.01]并提示最小有效售价。全部feasible:true端点经既有calculateProfit售价校验回归。
+- allocateBudget在报告顶层新增budgetCents、allocatedCents、remainingCents安全整数分，严格满足allocatedCents+remainingCents===budgetCents；保留旧totals结构。residualBudgetExact与remainingBudgetExact以{n,d}整数字符串保存余厘及完整余额；原budget减去投入的精确关系用有理数交叉相乘断言。页面余额直接显示原始精度，与Markdown一致，60.009投入60后显示0.009。
+- 定价目标率统一[0,100)，HTML移除99.99的过严上界，由JS严格校验并用setCustomValidity同步控件；99.999有效，100无效。
+
+第二轮实跑node tests/run.js：TOTAL PASS 450，退出码0；原371项及第一轮448项逐字保留，相对HEAD仅新增79项（R10-01至R10-15、PM01至PM26、MX01至MX22、V41-UI01至V41-UI16）。包括真实Promise子进程迟到/跨格式复制验证。完整名称和关键实测输出见HANDOFF.md顶部。真实浏览器窄屏视觉、系统剪贴板与真实下载未验证；DOM替身事件、滚动结构、转义、空态和错误态已验证。
 
 ## v4.0 预算组合与竞品定价建议
 
@@ -24,7 +61,7 @@
 导出为 window.__ecCore.buildPricingAdvice(state, marketId, productId, options)。市场和商品必须存在且匹配、商品ID唯一；缺价格、采购价、物流参数、佣金或汇率均返回明确errors和空导出。options仅接受targetMarginPct，默认20，严格数字范围为[0,100)。
 
 - 复用competitorPriceBands的同市场同明确币种、每独立竞品最新记录及R-7分位数口径，保留sampleCount、p25、median、p75。样本少于3个时ok仍为true，但status=insufficient并警示暂定参考。无竞品位置为「无竞品」。
-- 复用profitBasis/profitFloor和minimumCentPrice计算保本价、目标价。建议下限为max(保本价,P25)并向上取分，上限优先采用P75并向下取分；无竞品时回退到目标价。lowerSource和upperSource明确记录「保本价/竞品P25」与「目标价/竞品P75」。目标价是独立利润参考，不在已有市场带上沿之外额外扩大区间。
+- 复用profitBasis/profitFloor和minimumCentPrice计算保本价、目标价。建议下限为max(0.01,保本价,P25)并按精确分位数向上取分，上限优先采用P75并向下取分；无竞品时回退到目标价。lowerSource和upperSource明确记录「保本价/竞品P25」与「目标价/竞品P75」。目标价是独立利润参考，不在已有市场带上沿之外额外扩大区间。
 - 下限大于上限或没有可计算上限时feasible=false、suggestedRange两端均为null，原lowerBound/upperBound仍保留供核查并明确警示。保本价本身不可计算时返回ok=false，避免给出虚假成本底线。
 - 当前位置独立依据市场带判定。低于P25为「低于下限」，P25至P50含端点为「带内低位」，高于P50至P75含上端点为「带内高位」，高于P75为「高于上限」。该位置描述市场位置，建议区间另受成本底线约束。
 - 返回商品、市场、币种、当前价、价格带、保本价、目标价、区间、来源、位置、状态、warnings及rows/csv/markdown。CSV与Markdown复用现有安全工具。函数确定、只读，不替代合规核查或真实需求验证。

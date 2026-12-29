@@ -1,5 +1,323 @@
 # HANDOFF
 
+## v4.1 第二轮监督验收 · 2026-12-29
+
+### 当前进度
+
+- 已按监督方五项要求用git grep -n逐条读取并公开贴出r10及v4.1实现证据，完成原断言保护、79项新增测试逐条断言核对、真实复跑和文档同步。
+- 本轮实际复现一处遗漏：商品显式币种USD、原市场CNY时，促销模拟拒绝，而定价矩阵返回可定价和40%净利率。新增MX21先失败（TOTAL PASS 449、1项FAIL），补齐校验后完整TOTAL PASS 450、0项FAIL。
+- 决策与理由：矩阵必须先校验原商品显式币种与原市场配置匹配，复用selectionScope给出的market判定；错配返回明确errors及空报告，合法显式币种保持原有跨市场换算。没有调整利润公式、定价域或旧断言。
+- r10已核对：安全百分数与报告有限性、理论零价及最小可执行0.01、精确有理分位数、整数分预算字段、余厘显示、目标净利率[0,100)及控件有效性。
+- v4.1已核对：促销参数和预测/成本复用、保本广告费与盈亏三态、有限性/只读/确定性、安全导出；矩阵币种隔离、缺项原因、精确稳定排序与建议复用；两个面板的esc、空/错误态、滚动结构及复制迟到保护。
+
+### 已改文件清单
+
+- dist/index.html：第二轮仅补原商品显式币种匹配校验。
+- tests/run.js：第二轮仅新增MX21、MX22；第一轮448项完整保留，相对HEAD原371项累计新增79项。
+- README.md：更新450项/79项验收及原商品币种契约。
+- VERSIONS.md：v4.1记录追加币种问题与450项第二轮结果。
+- THIRD_PARTY_NOTICES.md：说明第二轮独立修复，没有新增第三方代码或运行依赖。
+- HANDOFF.md：新增本五节、当前grep行号及79项测试逐项断言表；以下交接保留为历史。
+
+### 验证结果与真实输出
+
+node tests/run.js实际末尾：
+
+    PASS R10-15 敏感度报告递归有限并明确范围错误
+    PASS MX21 原商品币种错配拒绝且无报告
+    PASS MX22 原商品显式匹配币种保留合法跨市场换算
+    TOTAL PASS 450
+
+- 退出码0，450条PASS、失败数0，stderr为空。
+- 将git show HEAD:tests/run.js读取的原测试源码直接放在当前实现上独立执行：TOTAL PASS 371、退出码0、371条PASS、stderr为空。该操作只读取Git对象。
+- 文本比较：原371项源码按Git内容统一换行后完全一致=true；第一轮448项源码逐字保留=true。测试文件相对HEAD新增93行、删除0行。
+- 新增79项均有具体断言，共229处assert调用；3类恒真模式匹配均0；未定义或复制simulatePromotion/buildPricingMatrix/profitBasis/forecastSnapshots/calculateProfit核心算法。金额和边界采用固定期望值；确定性、只读、有限性等性质通过固定夹具、独立状态快照、导出文本和真实Promise断言。
+- 真实浏览器视觉、系统剪贴板和原生下载仍未验证；本轮已真实执行DOM替身和Promise子进程测试。
+
+#### r10当前关键行（git grep -n原始输出）
+
+    dist/index.html:83:function safePercent(value){if(!finite(value))return null;var pct=value*100;if(!finite(pct))return null;var rounded=r2(pct);return finite(rounded)?rounded:null}
+    dist/index.html:86:function exactCent(value,up){var n=BigInt(value.n)*100n,d=BigInt(value.d);return Number(up?(n+d-1n)/d:n/d)/100}
+    dist/index.html:1092:    var n=a*100n+(b-a)*BigInt((pos-lo)*100),d=fixed.unit*100n;exact["p"+(p*100)]={n:String(n),d:String(d)};return decimalRatio(n,d)
+    dist/index.html:2168:    var result=evaluateProduct(p,m,weights),pr=result.profit,ws=result.weighted,rs=result.rule,reasons=[];if(pr.ok&&safePercent(pr.netMargin)===null)return decisionFailure(["计算范围错误，净利率百分数无法安全表示"]);
+    dist/index.html:2307:    var score=meanMetric(metrics,"weightedScore"),margin=meanMetric(metrics,"netMargin"),productCount=items.length;var marginPct=safePercent(margin);if(margin!==null&&marginPct===null)return decisionFailure(["计算范围错误，市场净利率百分数无法安全表示"]);
+    dist/index.html:2494:  var residual=fixedBudget.values[0]*100n-budgetCents*fixedBudget.unit;return{ok:true,errors:[],source:scope.source,currency:"CNY",budget,budgetCents:Number(budgetCents),allocatedCents:Number(allocated),remainingCents:Number(remaining),residualBudgetExact:{n:String(residual),d:String(fixedBudget.unit*100n)},remainingBudgetExact:{n:String(fixedBudget.values[0]*100n-allocated*fixedBudget.unit),d:String(fixedBudget.unit*100n)},rows,totals,excluded,warnings,message,csv:toCsv(csvRows),markdown:md.join("\n")}
+    dist/index.html:2504:  if(!finite(targetMarginPct)||targetMarginPct<0||targetMarginPct>=100)errors.push("目标净利率百分数必须在[0,100)内");
+    dist/index.html:2517:  var floorValue=exactValue(Math.max(0.01,floor.price)),lower=band&&compareExact(band.exact.p25,floorValue)>0?band.exact.p25:floorValue;
+    dist/index.html:2518:  var upper=band?band.exact.p75:target.ok?exactValue(Math.max(0.01,target.price)):null;
+    dist/index.html:2522:  var current=exactValue(p.price),position=!band?"无竞品":compareExact(current,band.exact.p25)<0?"低于下限":compareExact(current,band.exact.p75)>0?"高于上限":compareExact(current,band.exact.p50)<=0?"带内低位":"带内高位";if(floor.price===0)warnings.push("理论保本价为0，可执行建议采用最小正分币售价0.01");
+    dist/index.html:2587:  if(!finite(targetMarginPct)||targetMarginPct<0||targetMarginPct>=100)errors.push("目标净利率百分数必须在[0,100)内");
+    dist/index.html:3947:  $("#budgetCards").innerHTML=t?[["已分配CNY",t.allocatedCost],["剩余预算CNY",t.remainingBudget],["情景月利润CNY",t.expectedMonthlyProfit],["配置件数",t.itemCount]].map(x=>'<div class="card metric"><div class="label">'+esc(x[0])+'</div><div class="value">'+esc(x[0]==="剩余预算CNY"?String(x[1]):fmtNum(x[1]))+'</div></div>').join(""):"";
+    dist/index.html:3961:  var targetControl=$("#pricingAdviceTarget"),targetValue=parseDecimalNumber(targetControl.value);if(targetControl.setCustomValidity)targetControl.setCustomValidity(targetValue===null||targetValue<0||targetValue>=100?"目标净利率百分数必须在[0,100)内":"");var r=currentPricingAdvice();$("#pricingAdviceSource").textContent=source();$("#pricingAdviceNotice").textContent=!products.length?"暂无可生成建议的商品":r.ok?[r.message].concat(r.warnings).join("；"):r.errors.join("；");
+
+#### v4.1当前核心及面板关键行（git grep -n原始输出）
+
+    dist/index.html:2532:function simulatePromotion(state,marketId,productId,options={}){
+    dist/index.html:2546:  var forecast=forecastSnapshots(state,{productId}),sales=forecast.rows.find(r=>r.metric==="sales");
+    dist/index.html:2551:  var baseline=profitBasis({...p,market:m}),promo=profitBasis({...p,price:promoPrice,market:m});
+    dist/index.html:2571:    roi:adSpend===0?null:decimalRatio(incrementalN, gainD*ads.values[0]),breakEvenAdSpend:gainN<0n?null:Number(gainN*100n/gainD)/100,
+    dist/index.html:2572:    verdict:incrementalN>0n?"值得投放":incrementalN===0n?"保本":"不建议",warnings,forecastDate:sales.predictionDate,message:"同一时长与整数销量对照；基线不促销且不投广告。"};
+    dist/index.html:2583:function buildPricingMatrix(state,productId,options={}){
+    dist/index.html:2592:  if(Object.hasOwn(p,"currency")&&!sourceMarket)return decisionFailure(["原商品币种与所属市场配置不匹配，无法换算定价"]);
+    dist/index.html:2614:          var advice=buildPricingAdvice(scenario,mid,p.id,{targetMarginPct});
+    dist/index.html:2624:  rows.sort((a,b)=>{var cmp=a.netMarginPct===null&&b.netMarginPct!==null?1:b.netMarginPct===null&&a.netMarginPct!==null?-1:a.netMarginPct===null?0:-compareExact(marginRatios.get(a.marketId),marginRatios.get(b.marketId));return cmp||(a.marketId<b.marketId?-1:a.marketId>b.marketId?1:0)});
+    dist/index.html:3940:  return copyMarkdown(read,preview,field,message,function(){return decisionRevisions[panel]===version&&decisionCopyRequests[panel]===request})
+    dist/index.html:3981:function renderPromotion(){
+    dist/index.html:3992:function renderPricingMatrix(){
+    dist/index.html:4001:function v41ReportFields(prefix,r){
+
+#### 新增测试名称与断言要点（79项）
+
+| 新增测试名 | 断言要点 |
+| --- | --- |
+| R10-01 行动清单百分数溢出明确失败 | 极小售价1e-305：ok=false、计算范围错误、rows/csv/markdown为空 |
+| R10-02 市场对比阻止百分数溢出导出 | 市场对比同样拒绝1e-305，递归数值有限且导出无非有限文本 |
+| R10-03 零成本保留理论零价且建议为正分币 | 零成本理论保本/目标均0；可行建议固定为[0.01,0.01] |
+| R10-04 所有可行建议端点通过既有售价校验 | 15种成本/竞品组合，共18个可行端点经calculateProfit校验且≥0.01 |
+| R10-05 精确P25跨分币边界不能伪造可行区间 | 精确P25边界：下限75.01、上限75、低于下限、不可行 |
+| R10-06 竞品定位直接比较精确P25 | 当前价75低于精确P25，分子分母交叉相乘符合精确差额 |
+| R10-07 分币预算精确整数守恒 | 预算0.12：budgetCents=12、allocatedCents=10、remainingCents=2并严格守恒 |
+| R10-08 预算余厘以精确有理数保留 | 预算60.009：整数分6000/6000/0，余额和有理数均等于0.009 |
+| R10-09 页面余额与Markdown均为原始余厘 | 页面与Markdown都显示0.009，页面不显示虚构余额0.01 |
+| R10-10 目标率任意小于100并同步控件有效性 | 99.999控件有效且可导出；100无效禁用；不存在99.99上限 |
+| R10-11 全部决策报告递归有限与文本无非有限值 | 正常、极小、最小正数输入下，10种决策报告递归有限且导出安全 |
+| R10-12 上沿精确向下取分不提前舍入 | 贴近分币上沿：下限75、上限75、feasible=true |
+| PM01 手算促销收入成本增量与ROI | 固定促销样例：90/10件/20件/1800/1280/520/400/120/ROI1.2/保本广告220 |
+| PM02 默认弹性和广告费给出固定结果 | 默认弹性1.5、广告0、12件、利润372、增量-28、ROI与保本广告为空 |
+| PM03 折扣零严格拒绝 | 折扣0拒绝并指明discountPct |
+| PM04 折扣100和负数严格拒绝 | 折扣100、-1、96全部拒绝 |
+| PM05 折扣非数与数字字符串严格拒绝 | 数字字符串、空值、非数、非有限值、布尔值拒绝且空导出 |
+| PM06 持续天数严格整数与边界 | 非法/非整数天数拒绝；1天与90天边界有效 |
+| PM07 广告为零时ROI为空且金额有效 | 广告0：ROI=null、增量220、总成本1180，递归有限 |
+| PM08 非法广告费严格拒绝 | 负数、字符串、空值、非有限值、超过1e9的广告费全部拒绝 |
+| PM09 广告上限1e9有限且仍反映亏损 | 广告1e9有效；利润-999999380、增量-999999780、结论不建议 |
+| PM10 缺成本不产生可执行模拟 | 缺采购价明确拒绝 |
+| PM11 缺售价与缺汇率明确失败 | 缺售价与缺汇率分别拒绝并给对应原因 |
+| PM12 缺预测不借用当前商品销量 | 无快照而当前销量999仍拒绝，不能借当前值补历史预测 |
+| PM13 零销量预测明确无法模拟 | 全零销量预测拒绝并说明日均销量须大于0 |
+| PM14 弹性0无销量增量 | 弹性0：基线/促销均10件，促销利润310、增量-90 |
+| PM15 非法弹性严格拒绝 | 负数、超过10、字符串、空值及非有限弹性全部拒绝 |
+| PM16 保本广告费相邻分币精确三态 | 广告219.99/220/220.01：增量0.01/0/-0.01且结论三态准确 |
+| PM17 保本广告费向下取分保留真实边界 | 精确保本广告费向下取分219.99；投219.99值得、220不建议 |
+| PM18 预测均值口径与销量向上取整 | 日均1/3、一天两情景均向上取整1件并在文档说明 |
+| PM19 复用十进制折后价到分 | 10.05九折固定得到9.05 |
+| PM20 折后零分售价拒绝且不钳制折扣 | 0.01折扣95%后不足一分严格拒绝 |
+| PM21 缺市场未知商品和错配严格失败 | 未知市场、未知商品、市场错配失败且空CSV |
+| PM22 冻结状态确定性且不改原数据 | 冻结状态前后完全相等、重复调用结果相等，返回ok=true |
+| PM23 CSV各公式前缀防护与Markdown完整转义 | 四种公式前缀均加保护；Markdown完整转义竖线/方括号/HTML/换行 |
+| PM24 极大销量安全拒绝且导出为空 | 极大销量超安全整数明确失败、递归有限、空CSV |
+| PM25 汇率采购物流佣金逐项复用 | 采购500、物流50、佣金90、总成本640、利润260、基线350 |
+| PM26 非对象及未知选项失败 | 非对象、数组、文本及未知选项拒绝并给errors |
+| MX01 两市场换汇费用与稳定排序固定值 | 两市场固定换汇：CNY净利40/40%；USD当地价200、CNY净利25/25% |
+| MX02 同净利率按市场ID升序 | 同利润率市场按ID a、t升序，最优为a |
+| MX03 缺汇率单列且不混入最优 | 缺汇率行字段置null、status缺汇率，最优仍为t |
+| MX04 缺竞品仍给成本区间并警示 | 无竞品：样本0、band=null、建议137.5～183.34并警示 |
+| MX05 亏损市场参与排序但不伪造正利润 | 亏损市场保留净利-70、净利率-70%，排在盈利市场之后 |
+| MX06 零成本矩阵所有可行下限至少一分 | 零成本两市场建议均[0.01,0.01]，售价通过calculateProfit |
+| MX07 币种与市场隔离竞品样本 | 异市场异币种隔离；t样本4、P25/50/75=75/90/105，u样本3=160/180/200 |
+| MX08 缺采购成本所有市场明确缺成本 | 缺采购价两市场均缺成本、利润率和建议为空、无最优 |
+| MX09 缺价格不回填虚构当地价 | 缺原售价两市场priceLocal均null且数据不足，不回填 |
+| MX10 反向汇率与正向汇率结果相同 | 正向汇率2与反向0.5得到相同金额和建议，保留方向 |
+| MX11 CSV公式前缀全部防护 | 四种公式前缀在CSV商品名及市场名均受保护 |
+| MX12 Markdown转义竖线方括号HTML与换行 | Markdown完整转义竖线、方括号、HTML与换行 |
+| MX13 冻结状态重复调用确定且无修改 | 冻结状态不变、重复输出相等、市场行数固定2 |
+| MX14 非法选项未知商品重复市场拒绝 | 非法对象/目标、未知商品、重复市场拒绝且空导出 |
+| MX15 无市场返回明确空矩阵 | 无市场返回空行、市场数0、最优null |
+| MX16 成本高于竞品上沿保留不可行原因 | 成本高于竞品上沿：建议null、明确不可行原因、净利-10 |
+| MX17 原市场缺汇率不借用其它币种原价 | 原市场缺汇率保留自身价100；其它市场不能借价，均无利润和最优 |
+| MX18 目标率改变仅更新建议并标注币种 | 目标30%只改变目标上沿到220，净利保持25并标注当地币 |
+| MX19 极小原价返回有限数据不足 | 极小原价指标为空、数值有限、导出安全且给范围警示 |
+| V41-UI01 两面板导航及商品市场HTML完整转义 | 导航存在；商品、市场文本在两面板完整HTML转义 |
+| V41-UI02 促销输入更新卡片情景表与CSV下载复制 | 促销输入更新、卡片结论、表格收入1800、复制/下载与报告全文相等，零存储写入 |
+| V41-UI03 矩阵输入下载CSV及复制报告完全一致 | 矩阵目标30，复制/下载与报告全文相等，页面标注美元市场/USD |
+| V41-UI04 促销非法参数清空报告禁用并恢复 | 促销非法折扣清空卡片和导出、禁下载，恢复合法值后可导出 |
+| V41-UI05 矩阵非法目标有效性与错误态清屏 | 矩阵目标100无效清屏，99.999有效并恢复导出 |
+| V41-UI06 来源切换清空两个新面板旧结果 | 切换空来源清除两面板结果，切回demo恢复 |
+| V41-UI07 删除最后商品清除两面板 | 删除最后商品清空选择、报告、表格并禁用导出 |
+| V41-UI08 无剪贴板时完整报告回退选中 | 无剪贴板时四种报告全文回退选中，含来源/商品ID并打开预览 |
+| V41-UI09 缺预测促销错误态不影响矩阵 | 缺预测时促销错误清屏，矩阵仍可导出 |
+| V41-UI10 窄屏复用滚动表格且新控件ID唯一 | 两个表格均有滚动容器，30个新控件ID互不重复 |
+| V41-UI11 促销来源切回仍拒绝迟到失败 | 来源切回后迟到失败不选中、不打开旧预览、不覆盖当前提示 |
+| V41-UI12 矩阵来源切回仍拒绝迟到成功 | 矩阵来源切回后迟到成功不覆盖当前提示 |
+| V41-UI13 促销跨格式复制仅最新回退 | 促销跨格式复制只有最新请求回退，选中1次且全文一致 |
+| V41-UI14 矩阵跨格式复制仅最新回退 | 矩阵跨格式复制只有最新请求回退，选中1次且全文一致 |
+| V41-UI15 促销参数改回原值仍拒绝迟到失败 | 促销参数改回原值、报告相同，迟到失败仍无副作用 |
+| MX20 净利率显示同值仍按精确利润率排序 | 显示利润率均40，精确排序仍t在a前，最优t |
+| R10-13 精确成本底线等于显示P25仍识别竞品来源 | 保本75等于显示P25时，精确下限75.01且来源为竞品P25 |
+| V41-UI16 初始空数据禁用所有新导出 | 初始无商品时六个新导出按钮全禁用、报告为空、下载0次 |
+| R10-14 通用及穿透报告极端百分数无溢出文本 | 通用及穿透报告缺失百分数明确报计算范围错误，全部导出无非有限文本 |
+| R10-15 敏感度报告递归有限并明确范围错误 | 敏感度报告明确范围错误、递归有限、无效SVG与CSV为空 |
+| MX21 原商品币种错配拒绝且无报告 | 原商品USD与CNY市场错配拒绝、空导出、状态不变、数值有限 |
+| MX22 原商品显式匹配币种保留合法跨市场换算 | 显式匹配CNY合法，两市场固定金额保持，原币种不变 |
+
+### 下一步清单
+
+- 本轮授权收尾已完成；监督方可按上述行号、原测试源码保留结果和逐项断言表验收。
+- 若需要真实浏览器视觉、系统剪贴板或原生下载验证，继续明确记录实测结果；当前不宣称这些原生行为通过。
+
+### 关键约束
+
+- 不执行Git暂存、提交、推送、切换、回退或恢复等写操作；仅保留六个授权文件的工作区改动。
+- 不删改或放宽任何既有断言；纯前端单文件离线运行、localStorage/v3结构及演示数据标识保持。
+- UTF-8读写；不记录真实凭据或禁用鉴权组合文本；扫描只输出匹配数量。
+
+---
+
+
+## v4.1 本轮交接 · 2026-12-29
+
+### 当前进度
+
+- 已通读plus-xc-ec-r10复审报告的P1/P2章节并复现边界，完成全部两项P1和四项P2修复。安全百分数进一步覆盖通用报告、穿透报告、评分证据与敏感度图表。
+- 已实现并导出simulatePromotion和buildPricingMatrix，接入两个前端面板、安全CSV/Markdown、参数与来源变化清屏、空/错误态、滚动表格及复制修订号保护。
+- 工程决策：促销沿用预算的预测近30天销量/30口径；基线和促销销量分别向上取整到整件。最大广告费衡量相对不促销基线的增量保本，先精确求差再向下取分。
+- 工程决策：矩阵用原市场价经CNY换算其它市场价，采购价保持CNY，采用目标市场物流和佣金；costCny不含佣金，利润包含佣金。可定价表示成本利润可计算，建议区间不可行仍返回null端点和原因。排序采用精确利润率，再按市场ID稳定排序。
+- 工程决策：原测试完整比较totals对象，预算精确字段新增在报告顶层，保持旧结构与旧断言。分币、余厘分别用安全整数及整数字符串有理数表示。
+- 已实跑TOTAL PASS 448、退出码0，原371项测试逐字保留，仅新增77项。本轮范围内没有剩余实现事项。
+
+### 已改文件清单
+
+- dist/index.html：r10修复、促销模拟与定价矩阵纯函数、前端面板及安全导出，保持单文件。
+- tests/run.js：只新增77项真实回归，含固定金额、精确边界、递归有限性、DOM事件及真实Promise子进程；原测试逐字保留。
+- README.md：v4.1接口、严格参数、币种与取整口径、精确预算和版本验证说明。
+- VERSIONS.md：v4.1变更与448项验收记录。
+- THIRD_PARTY_NOTICES.md：沿用既有Saleor概念记录，明确独立实现、无新增运行依赖，本轮未重新联网核验许可证。
+- HANDOFF.md：顶部新增本五节，以下旧交接作为历史原样保留。
+
+### 验证结果与真实输出
+
+基线Git读取：8cef9ca43cf334d6946c0f56d5011d384001bece；初始git status --short为空。
+首次node tests/run.js：TOTAL PASS 371、退出码0。最终实现实跑：
+
+    PASS MX20 净利率显示同值仍按精确利润率排序
+    PASS R10-13 精确成本底线等于显示P25仍识别竞品来源
+    PASS V41-UI16 初始空数据禁用所有新导出
+    PASS R10-14 通用及穿透报告极端百分数无溢出文本
+    PASS R10-15 敏感度报告递归有限并明确范围错误
+    TOTAL PASS 448
+
+- 真实Node返回status=0、stderr为空。旧测试文本去除新增段后与原文件完全相等：oldTestsExactlyPreserved=true；git diff --numstat此前实测测试文件删除0行。
+- 促销独立运行输出：promoPrice=90、baselineUnits=10、promoUnits=20、revenue=1800、totalCost=1280、promoProfit=520、baselineProfit=400、incrementalProfit=120、roi=1.2、breakEvenAdSpend=220、verdict=值得投放。
+- 边界独立运行输出：adSpend=219.99/220/220.01，incrementalProfit=0.01/0/-0.01，verdict=值得投放/保本/不建议。
+- 极端输入1e-305：行动清单与市场对比均返回errors=[计算范围错误，净利率百分数无法安全表示]，无CSV/Markdown输出。
+- 零成本独立输出：breakEvenPrice=0、targetPrice=0、suggestedRange={min:0.01,max:0.01}。精确P25边界测试固定得到lowerBound=75.01、upperBound=75、feasible=false。
+- 预算60.009独立输出：budgetCents=6000、allocatedCents=6000、remainingCents=0、remainingBudget=0.009、residualBudgetExact={n:900,d:100000}；页面回归确认不显示虚构的0.01余额。
+- 矩阵独立输出：t/CNY价100、成本CNY50、净利CNY40、净利率40%；u/USD当地价200、CNY价100、成本CNY55、净利CNY25、净利率25%。
+- 真实浏览器窄屏视觉、系统剪贴板和浏览器真实下载未验证；本轮已验证DOM替身完整导出相等、转义、空/错误态、来源切换、删除商品与复制迟到/跨格式顺序，以及滚动容器结构。
+
+- 最终核验：node tests/run.js输出TOTAL PASS 448、448条PASS、0条FAIL、退出码0、stderr为空；git diff --check退出码0（仅Windows换行转换提示）；tests/run.js差异为新增89行、删除0行；旧测试逐字保留核验true；外链资源引用0。
+- 禁用文本扫描：rg在本环境不可用，改用git grep --no-index -c -i -E，最终退出码1、stdout/stderr均空，表示六个改动文件无匹配；扫描仅检查文本模式，不代表独立凭据审计。
+- 最终git status --short仅列六个授权文件修改，HEAD仍为8cef9ca43cf334d6946c0f56d5011d384001bece。
+
+新增测试完整名称（77项）：
+
+#### r10回归
+
+- R10-01 行动清单百分数溢出明确失败
+- R10-02 市场对比阻止百分数溢出导出
+- R10-03 零成本保留理论零价且建议为正分币
+- R10-04 所有可行建议端点通过既有售价校验
+- R10-05 精确P25跨分币边界不能伪造可行区间
+- R10-06 竞品定位直接比较精确P25
+- R10-07 分币预算精确整数守恒
+- R10-08 预算余厘以精确有理数保留
+- R10-09 页面余额与Markdown均为原始余厘
+- R10-10 目标率任意小于100并同步控件有效性
+- R10-11 全部决策报告递归有限与文本无非有限值
+- R10-12 上沿精确向下取分不提前舍入
+- R10-13 精确成本底线等于显示P25仍识别竞品来源
+- R10-14 通用及穿透报告极端百分数无溢出文本
+- R10-15 敏感度报告递归有限并明确范围错误
+
+#### 促销模拟
+
+- PM01 手算促销收入成本增量与ROI
+- PM02 默认弹性和广告费给出固定结果
+- PM03 折扣零严格拒绝
+- PM04 折扣100和负数严格拒绝
+- PM05 折扣非数与数字字符串严格拒绝
+- PM06 持续天数严格整数与边界
+- PM07 广告为零时ROI为空且金额有效
+- PM08 非法广告费严格拒绝
+- PM09 广告上限1e9有限且仍反映亏损
+- PM10 缺成本不产生可执行模拟
+- PM11 缺售价与缺汇率明确失败
+- PM12 缺预测不借用当前商品销量
+- PM13 零销量预测明确无法模拟
+- PM14 弹性0无销量增量
+- PM15 非法弹性严格拒绝
+- PM16 保本广告费相邻分币精确三态
+- PM17 保本广告费向下取分保留真实边界
+- PM18 预测均值口径与销量向上取整
+- PM19 复用十进制折后价到分
+- PM20 折后零分售价拒绝且不钳制折扣
+- PM21 缺市场未知商品和错配严格失败
+- PM22 冻结状态确定性且不改原数据
+- PM23 CSV各公式前缀防护与Markdown完整转义
+- PM24 极大销量安全拒绝且导出为空
+- PM25 汇率采购物流佣金逐项复用
+- PM26 非对象及未知选项失败
+
+#### 定价矩阵
+
+- MX01 两市场换汇费用与稳定排序固定值
+- MX02 同净利率按市场ID升序
+- MX03 缺汇率单列且不混入最优
+- MX04 缺竞品仍给成本区间并警示
+- MX05 亏损市场参与排序但不伪造正利润
+- MX06 零成本矩阵所有可行下限至少一分
+- MX07 币种与市场隔离竞品样本
+- MX08 缺采购成本所有市场明确缺成本
+- MX09 缺价格不回填虚构当地价
+- MX10 反向汇率与正向汇率结果相同
+- MX11 CSV公式前缀全部防护
+- MX12 Markdown转义竖线方括号HTML与换行
+- MX13 冻结状态重复调用确定且无修改
+- MX14 非法选项未知商品重复市场拒绝
+- MX15 无市场返回明确空矩阵
+- MX16 成本高于竞品上沿保留不可行原因
+- MX17 原市场缺汇率不借用其它币种原价
+- MX18 目标率改变仅更新建议并标注币种
+- MX19 极小原价返回有限数据不足
+- MX20 净利率显示同值仍按精确利润率排序
+
+#### 前端面板
+
+- V41-UI01 两面板导航及商品市场HTML完整转义
+- V41-UI02 促销输入更新卡片情景表与CSV下载复制
+- V41-UI03 矩阵输入下载CSV及复制报告完全一致
+- V41-UI04 促销非法参数清空报告禁用并恢复
+- V41-UI05 矩阵非法目标有效性与错误态清屏
+- V41-UI06 来源切换清空两个新面板旧结果
+- V41-UI07 删除最后商品清除两面板
+- V41-UI08 无剪贴板时完整报告回退选中
+- V41-UI09 缺预测促销错误态不影响矩阵
+- V41-UI10 窄屏复用滚动表格且新控件ID唯一
+- V41-UI11 促销来源切回仍拒绝迟到失败
+- V41-UI12 矩阵来源切回仍拒绝迟到成功
+- V41-UI13 促销跨格式复制仅最新回退
+- V41-UI14 矩阵跨格式复制仅最新回退
+- V41-UI15 促销参数改回原值仍拒绝迟到失败
+- V41-UI16 初始空数据禁用所有新导出
+
+### 下一步清单
+
+- 本轮实现与自动回归已完成，当前工作区交由监督验收；如有反馈，在本会话继续。
+- 真实浏览器视觉、原生下载和系统剪贴板为未验证项，当前不据此宣称通过。
+- 本轮明确禁止Git写操作及发布，未提交、推送、切换分支或部署。
+
+### 关键约束
+
+- 继续使用简体中文；所有文件UTF-8；单文件dist/index.html可离线打开，保留演示数据标识与v3存档结构。
+- 不删改或放宽任何原断言。调用现有成本、汇率、预测、CSV安全和Markdown转义函数，不另外定义利润公式。
+- 本轮用户明确禁止任何Git写操作。新变更仅保留工作区，基线HEAD为8cef9ca，不声称产生新commit或远端部署。
+- 不写入真实凭据或禁止的鉴权组合文本；扫描只输出匹配数量，不输出敏感内容。
+
+---
+
+以下为历史交接记录，历史HEAD与验证结果不代表当前工作区。
+
+
 ## v4.0 第二轮监督验收 · 2026-12-29
 
 ### 当前进度
