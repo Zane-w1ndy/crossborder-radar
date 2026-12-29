@@ -3820,4 +3820,355 @@ t("CL30 只读取自有参数与自有库存",()=>{
   const next=c.planClearance(s,inherited);
   assert.deepStrictEqual([next.rows[0].stock,next.rows[0].recommended.discountPct],[18,20])
 });
+
+// v4.3 演示商品的固定值按当地金额与十进制汇率独立核算，日净利只在整日结算时取分。
+function salesFixture(product={},market={}){
+  const s=promotionFixture();
+  Object.assign(s.sources.demo.products[0],product);Object.assign(s.markets[0],market);
+  return s
+}
+function usPrice(elasticity,priceStepPct){
+  const r=c.optimizePrice(c.defaultState(),{marketId:"us",elasticity,priceStepPct});
+  assert.strictEqual(r.rows.length,1);
+  const x=r.rows[0];
+  return [x.productId,x.optimalK,x.optimalPrice,x.optimalUnits,x.optimalDailyProfitCny,x.upliftCny,x.upliftPct,x.priceDeltaPct,x.direction]
+}
+t("PO01 零涨跌逐行对照四市场",()=>{
+  const r=c.optimizePrice(c.defaultState(),{maxUpliftPct:0,maxDiscountPct:0});
+  assert.deepStrictEqual(Array.from(r.rows,x=>[x.marketId,x.baselinePrice,x.optimalPrice,x.baselineDailyProfitCny,x.optimalDailyProfitCny,x.optimalK,x.upliftCny]),[
+    ["au",69,69,24616.67,24616.67,0,0],["ca",49,49,16255.26,16255.26,0,0],
+    ["gb",39,39,24711.01,24711.01,0,0],["us",89,89,50142.45,50142.45,0,0]])
+});
+t("PO02 零提升汇总与空最佳商品",()=>{
+  const s=c.optimizePrice(c.defaultState(),{maxUpliftPct:0,maxDiscountPct:0}).summary;
+  assert.deepStrictEqual([s.productCount,s.computedCount,s.unavailableCount,s.totalBaselineDailyProfitCny,s.totalOptimalDailyProfitCny,s.totalUpliftCny,s.improvedCount,s.maxUpliftProduct],
+    [4,4,0,115725.39,115725.39,0,0,null])
+});
+t("PO03 美国零弹性保留基线",()=>assert.deepStrictEqual(usPrice(0,1),["SKU-DEMO-001",0,89,100,50142.45,0,0,0,"keep"]));
+t("PO04 美国弹性一与五点步长",()=>assert.deepStrictEqual(usPrice(1,5),["SKU-DEMO-001",10,133.5,66.67,52636.93,2494.48,4.97,50,"raise"]));
+t("PO05 美国弹性二与小数步长",()=>assert.deepStrictEqual(usPrice(2,2.5),["SKU-DEMO-001",-12,62.3,204.08,67050.36,16907.91,33.72,-30,"lower"]));
+t("PO06 美国降幅不足整档不越界",()=>assert.deepStrictEqual(usPrice(2,7),["SKU-DEMO-001",-4,64.08,192.9,65600.3,15457.85,30.83,-28,"lower"]));
+t("PO07 高弹性内部最优降价",()=>{
+  // 80、85、90 三档日净利分别为 4296.88、4315.08、4252.40。
+  const x=c.optimizePrice(salesFixture(),{elasticity:3,priceStepPct:5}).rows[0];
+  assert.deepStrictEqual([x.optimalPrice,x.optimalK,x.optimalUnits,x.optimalDailyProfitCny,x.upliftCny,x.direction],[85,-3,162.83,4315.08,315.08,"lower"])
+});
+t("PO08 日净利同分优先较近价格",()=>{
+  // 售价 190 仍为 99.99，200 与 300 均取分至 100。
+  const x=c.optimizePrice(salesFixture({purchasePrice:.01},{commissionRate:0}),{elasticity:1,priceStepPct:10,maxUpliftPct:200,baseDailyUnits:1}).rows[0];
+  assert.deepStrictEqual([x.optimalK,x.optimalPrice,x.upliftCny],[10,200,.01])
+});
+t("PO09 同一分币保留最小绝对档位",()=>{
+  const x=c.optimizePrice(salesFixture({price:.1,purchasePrice:.07},{commissionRate:0}),{elasticity:1}).rows[0];
+  assert.deepStrictEqual([x.optimalK,x.optimalPrice,x.optimalDailyProfitCny,x.priceDeltaPct],[45,.15,5.33,50])
+});
+t("PO10 十进制除法不丢最后一档",()=>{
+  const x=c.optimizePrice(salesFixture(),{elasticity:1,priceStepPct:.58,maxUpliftPct:2.9}).rows[0];
+  assert.deepStrictEqual([x.optimalK,x.optimalPrice,x.optimalDailyProfitCny],[5,102.9,4140.91])
+});
+t("PO11 全档同利保持原价",()=>{
+  const x=c.optimizePrice(salesFixture({purchasePrice:0}),{elasticity:1}).rows[0];
+  assert.deepStrictEqual([x.optimalK,x.optimalPrice,x.optimalDailyProfitCny,x.upliftCny,x.direction],[0,100,9000,0,"keep"])
+});
+t("PO12 基线零利润提升率为空",()=>{
+  const x=c.optimizePrice(salesFixture({purchasePrice:90}),{elasticity:1}).rows[0];
+  assert.deepStrictEqual([x.baselineDailyProfitCny,x.upliftCny,x.upliftPct],[0,3000,null])
+});
+t("PO13 正向提升汇总与最大商品",()=>{
+  const r=c.optimizePrice(salesFixture(),{elasticity:1}),s=r.summary;
+  assert.deepStrictEqual([s.totalBaselineDailyProfitCny,s.totalOptimalDailyProfitCny,s.totalUpliftCny,s.improvedCount,s.maxUpliftProduct.productId],[4000,5666.67,1666.67,1,"A"])
+});
+t("PO14 步长上下界拒绝",()=>{
+  for(const priceStepPct of [.4,10.1])v42Reject(c.optimizePrice(salesFixture(),{priceStepPct}),/priceStepPct/)
+});
+t("PO15 涨跌幅边界拒绝",()=>{
+  for(const [field,value] of [["maxUpliftPct",201],["maxUpliftPct",-1],["maxDiscountPct",51],["maxDiscountPct",-1]])
+    v42Reject(c.optimizePrice(salesFixture(),{[field]:value}),new RegExp(field))
+});
+t("PO16 弹性范围拒绝",()=>{
+  for(const elasticity of [-.1,10.1])v42Reject(c.optimizePrice(salesFixture(),{elasticity}),/elasticity/)
+});
+t("PO17 基线销量正数及上限",()=>{
+  for(const baseDailyUnits of [0,-1,1000001])v42Reject(c.optimizePrice(salesFixture(),{baseDailyUnits}),/baseDailyUnits/)
+});
+t("PO18 非数字与显式空字段拒绝",()=>{
+  for(const field of ["priceStepPct","maxUpliftPct","maxDiscountPct","elasticity","baseDailyUnits"])
+    for(const value of ["1",false,NaN,Infinity,-Infinity,null,undefined])v42Reject(c.optimizePrice(salesFixture(),{[field]:value}),new RegExp(field))
+});
+t("PO19 选项类型与额外键拒绝",()=>{
+  for(const o of [undefined,null,[],true,"us",new Date(0)])v42Reject(c.optimizePrice(salesFixture(),o),/对象/);
+  for(const o of [{extra:1},{[Symbol("x")]:1}])v42Reject(c.optimizePrice(salesFixture(),o),/不支持/)
+});
+t("PO20 未知市场和无效市场类型",()=>{
+  for(const marketId of ["","gone",true,1,null,undefined])v42Reject(c.optimizePrice(salesFixture(),{marketId}),/marketId/)
+});
+t("PO21 合法空市场与当前来源隔离",()=>{
+  const s=c.defaultState();assert.strictEqual(c.optimizePrice(s,{marketId:"jp"}).summary.productCount,0);
+  s.activeSource="imported";const r=c.optimizePrice(s);
+  assert.deepStrictEqual([r.source,r.rows.length,r.summary.totalUpliftCny],["已导入",0,0])
+});
+t("PO22 允许上限与最小步长",()=>{
+  const x=c.optimizePrice(salesFixture(),{priceStepPct:.5,maxUpliftPct:200,maxDiscountPct:50,elasticity:1,baseDailyUnits:1e6}).rows[0];
+  assert.deepStrictEqual([x.optimalK,x.optimalPrice,x.optimalDailyProfitCny],[400,300,73333333.33])
+});
+t("PO23 缺成本保留标识并清空数值",()=>{
+  const r=c.optimizePrice(salesFixture({purchasePrice:null})),x=r.rows[0];
+  assert.deepStrictEqual([x.productId,x.status,x.direction,r.summary.computedCount,r.summary.unavailableCount],["A","unavailable",null,0,1]);
+  assert.match(x.reason,/采购价/);
+  for(const k of ["baselinePrice","baselineDailyProfitCny","baselineUnits","optimalPrice","optimalK","optimalUnits","optimalDailyProfitCny","upliftCny","upliftPct","priceDeltaPct"])assert.strictEqual(x[k],null);
+  assertFiniteResult(r);assert.doesNotMatch(r.csv+r.markdown,/NaN|Infinity/)
+});
+t("PO24 缺价格缺汇率或基线低于半分",()=>{
+  for(const [s,why] of [[salesFixture({price:null}),/价格/],[salesFixture({},{exchangeRate:0}),/汇率/],[salesFixture({price:.004}),/售价/]]){
+    const x=c.optimizePrice(s,{maxUpliftPct:200}).rows[0];assert.strictEqual(x.status,"unavailable");assert.match(x.reason,why)
+  }
+});
+t("PO25 价格上限跳过无效涨价档",()=>{
+  const x=c.optimizePrice(salesFixture({price:1e12,purchasePrice:1e10}),{elasticity:1,baseDailyUnits:1}).rows[0];
+  assert.deepStrictEqual([x.status,x.optimalK,x.optimalPrice,x.upliftCny],["ok",0,1e12,0])
+});
+t("PO26 超大日利润不可用且无溢出",()=>{
+  const r=c.optimizePrice(salesFixture({price:1e12}),{baseDailyUnits:1e6});
+  assert.strictEqual(r.rows[0].status,"unavailable");assert.match(r.rows[0].reason,/范围/);assertFiniteResult(r)
+});
+t("PO27 排序优先提升再市场商品缺项末尾",()=>{
+  const s=salesFixture(),p=s.sources.demo.products[0];s.markets.push({...s.markets[0],id:"a"});
+  s.sources.demo.products=[{...p,id:"Z",purchasePrice:null},{...p,id:"Y"},p,{...p,id:"X",marketId:"a"},{...p,id:"B",purchasePrice:80}];
+  const r=c.optimizePrice(s,{elasticity:1});
+  assert.deepStrictEqual(Array.from(r.rows,x=>x.productId),["B","X","A","Y","Z"]);assert.strictEqual(r.summary.maxUpliftProduct.productId,"B")
+});
+t("PO28 冻结输入深比较及确定性",()=>v42Stable(c.optimizePrice,salesFixture(),{marketId:"t",elasticity:1.25,baseDailyUnits:10.5}));
+t("PO29 定价 CSV 公式防护与列数",()=>{
+  const r=c.optimizePrice(salesFixture({name:'=1,"x"'})),csv=c.priceOptCsv(r);
+  assert.strictEqual(csv,r.csv);assert.match(csv,/"'=1,""x"""/);assert.strictEqual(csv.split("\r\n")[0].split(",").length,17)
+});
+t("PO30 定价 Markdown 转义与列数",()=>{
+  const r=c.optimizePrice(salesFixture({name:"x|[<]\ny"}));assert.strictEqual(c.priceOptMarkdown(r),r.markdown);v42Markdown(r.markdown,17,3)
+});
+
+function breakRow(options={},product={},market={}){
+  return c.analyzeBreakEven(salesFixture(product,market),options).rows[0]
+}
+t("BE01 零固定成本与默认促销",()=>{
+  const x=breakRow();
+  assert.deepStrictEqual([x.unitProfitCny,x.fixedCostCny,x.breakEvenUnits,x.targetUnits,x.breakEvenRevenueCny,x.targetRevenueCny,x.promoPrice,x.promoUnitProfitCny,x.promoBreakEvenUnits,x.promoTargetUnits],[40,0,0,0,0,0,90,31,0,0])
+});
+t("BE02 整除时不多算一件",()=>{
+  const x=breakRow({fixedCostByMarket:{t:120},targetProfitCny:80});
+  assert.deepStrictEqual([x.breakEvenUnits,x.targetUnits,x.breakEvenRevenueCny,x.targetRevenueCny],[3,5,300,500])
+});
+t("BE03 超过整除边界一分向上取整",()=>{
+  const x=breakRow({fixedCostByMarket:{t:120.01},targetProfitCny:80});
+  assert.deepStrictEqual([x.breakEvenUnits,x.targetUnits,x.breakEvenRevenueCny,x.targetRevenueCny],[4,6,400,600])
+});
+t("BE04 固定成本与目标先精确相加",()=>{
+  const x=breakRow({fixedCostByMarket:{t:.1},targetProfitCny:.2},{price:1,purchasePrice:.6});
+  assert.deepStrictEqual([x.unitProfitCny,x.breakEvenUnits,x.targetUnits],[.3,1,1])
+});
+t("BE05 正利润目标与促销销量",()=>{
+  const x=breakRow({fixedCostByMarket:{t:124},targetProfitCny:1});
+  assert.deepStrictEqual([x.breakEvenUnits,x.targetUnits,x.promoPrice,x.promoUnitProfitCny,x.promoStatus,x.promoBreakEvenUnits,x.promoTargetUnits],[4,4,90,31,"ok",4,5])
+});
+t("BE06 基线亏损单列且保留促销亏损",()=>{
+  const x=breakRow({fixedCostByMarket:{t:100},targetProfitCny:25},{purchasePrice:100});
+  assert.deepStrictEqual([x.status,x.reason,x.unitProfitCny,x.breakEvenUnits,x.targetUnits,x.breakEvenRevenueCny,x.targetRevenueCny],
+    ["unprofitable","UNPROFITABLE_UNIT",-10,null,null,null,null]);
+  assert.deepStrictEqual([x.promoStatus,x.promoUnitProfitCny,x.promoBreakEvenUnits,x.promoTargetUnits],["unprofitable",-19,null,null])
+});
+t("BE07 原价恰好保本促销取分后仍可盈利",()=>{
+  const x=breakRow({fixedCostByMarket:{t:.01},targetProfitCny:.02,promoDiscountPct:0},{price:1.005,purchasePrice:1.005},{commissionRate:0});
+  assert.deepStrictEqual([x.unitProfitCny,x.status,x.reason,x.breakEvenUnits,x.targetUnits],[0,"unprofitable","UNPROFITABLE_UNIT",null,null]);
+  assert.deepStrictEqual([x.promoPrice,x.promoUnitProfitCny,x.promoStatus,x.promoBreakEvenUnits,x.promoTargetUnits],[1.01,.01,"ok",2,6])
+});
+t("BE08 原价盈利而促销净利为零",()=>{
+  const x=breakRow({fixedCostByMarket:{t:9}},{purchasePrice:81});
+  assert.deepStrictEqual([x.status,x.breakEvenUnits,x.promoStatus,x.promoUnitProfitCny,x.promoBreakEvenUnits,x.promoTargetUnits],["ok",1,"unprofitable",0,null,null])
+});
+t("BE09 促销售价不足半分不影响原价",()=>{
+  const x=breakRow({fixedCostByMarket:{t:.012},promoDiscountPct:50},{price:.006,purchasePrice:0},{commissionRate:0});
+  assert.deepStrictEqual([x.status,x.breakEvenUnits,x.promoPrice,x.promoStatus,x.promoUnitProfitCny,x.promoBreakEvenUnits,x.promoTargetUnits],["ok",2,null,"unavailable",null,null,null])
+});
+t("BE10 美国演示商品收入整批换汇",()=>{
+  const x=c.analyzeBreakEven(c.defaultState(),{fixedCostByMarket:{us:1200},targetProfitCny:1000}).rows[0];
+  assert.deepStrictEqual([x.productId,x.unitProfitCny,x.breakEvenUnits,x.targetUnits,x.breakEvenRevenueCny,x.targetRevenueCny],["SKU-DEMO-001",501.42,3,5,1920.86,3201.44]);
+  assert.deepStrictEqual([x.promoPrice,x.promoUnitProfitCny,x.promoBreakEvenUnits,x.promoTargetUnits],[80.1,443.8,3,5])
+});
+t("BE11 显示分币不参与销量反推",()=>{
+  // 美国商品三件精确净利约 1504.27338，显示单价乘三只得 1504.26。
+  const x=c.analyzeBreakEven(c.defaultState(),{fixedCostByMarket:{us:1504.27},targetProfitCny:.01}).rows[0];
+  assert.deepStrictEqual([x.breakEvenUnits,x.targetUnits],[3,4])
+});
+t("BE12 反向汇率换算净利与收入",()=>{
+  const x=breakRow({fixedCostByMarket:{t:260},targetProfitCny:1},{},{exchangeRate:2,exchangeDirection:"LOCAL_TO_CNY"});
+  assert.deepStrictEqual([x.unitProfitCny,x.breakEvenUnits,x.targetUnits,x.breakEvenRevenueCny,x.targetRevenueCny,x.promoUnitProfitCny],[130,2,3,400,600,112])
+});
+t("BE13 各市场成本隔离与汇总",()=>{
+  const r=c.analyzeBreakEven(c.defaultState(),{fixedCostByMarket:{us:1200},targetProfitCny:1000}),s=r.summary;
+  assert.deepStrictEqual(Array.from(r.rows,x=>[x.marketId,x.fixedCostCny,x.targetUnits]),[["us",1200,5],["au",0,5],["ca",0,7],["gb",0,5]]);
+  assert.deepStrictEqual([s.computedCount,s.okCount,s.totalBreakEvenUnits,s.totalTargetUnits],[4,4,3,22]);
+  assert.deepStrictEqual(structuredClone(s.marketBreakEven),{us:3,gb:0,au:0,ca:0})
+});
+t("BE14 销量降序再市场和商品亏损末尾",()=>{
+  const s=salesFixture(),p=s.sources.demo.products[0];s.markets.push({...s.markets[0],id:"a"});
+  s.sources.demo.products=[{...p,id:"L",purchasePrice:90},{...p,id:"Z"},p,{...p,id:"B",marketId:"a"},{...p,id:"M",purchasePrice:80},{...p,id:"N",purchasePrice:null}];
+  const r=c.analyzeBreakEven(s,{fixedCostByMarket:{t:120,a:120}}),sum=r.summary;
+  assert.deepStrictEqual(Array.from(r.rows,x=>[x.productId,x.breakEvenUnits]),[["M",12],["B",3],["A",3],["Z",3],["L",null]]);
+  assert.deepStrictEqual([sum.computedCount,sum.okCount,sum.unprofitableCount,sum.unavailableCount,sum.totalBreakEvenUnits],[5,4,1,1,21]);
+  assert.deepStrictEqual(structuredClone(sum.marketBreakEven),{t:18,a:3});assert.strictEqual(r.unavailable[0].productId,"N")
+});
+t("BE15 缺成本售价汇率或超限商品不出行",()=>{
+  for(const [s,reason] of [[salesFixture({purchasePrice:null}),/采购价/],[salesFixture({price:0}),/价格/],[salesFixture({},{exchangeRate:null}),/汇率/],[salesFixture({price:1e13}),/范围/]]){
+    const r=c.analyzeBreakEven(s,{});assert.deepStrictEqual([r.rows.length,r.summary.unavailableCount,r.unavailable[0].productId],[0,1,"A"]);
+    assert.match(r.unavailable[0].reason,reason);assert.strictEqual(r.csv.split("\r\n").length,1);assertFiniteResult(r)
+  }
+});
+t("BE16 超大成本不产生不安全销量",()=>{
+  const r=c.analyzeBreakEven(salesFixture(),{fixedCostByMarket:{t:Number.MAX_VALUE}});
+  assert.deepStrictEqual([r.ok,r.rows.length,r.summary.unavailableCount],[true,0,1]);assert.match(r.unavailable[0].reason,/整数范围/);
+  assertFiniteResult(r);assert.doesNotMatch(r.csv+r.markdown,/NaN|Infinity/)
+});
+t("BE17 收入超出分币范围单列",()=>{
+  const r=c.analyzeBreakEven(salesFixture({price:1e12,purchasePrice:899999999999}),{fixedCostByMarket:{t:1000}});
+  assert.deepStrictEqual([r.rows.length,r.summary.totalBreakEvenUnits],[0,0]);assert.match(r.unavailable[0].reason,/收入/)
+});
+t("BE18 固定成本拒绝负数非数和字符串",()=>{
+  for(const t of [-1,NaN,Infinity,-Infinity,null,undefined,true,"10"])v42Reject(c.analyzeBreakEven(salesFixture(),{fixedCostByMarket:{t}}),/fixedCostByMarket/)
+});
+t("BE19 固定成本映射类型及未知市场拒绝",()=>{
+  for(const fixedCostByMarket of [undefined,null,1,"t",[],false,new Date(),{u:0},{[Symbol("u")]:1}])
+    v42Reject(c.analyzeBreakEven(salesFixture(),{fixedCostByMarket}),/fixedCostByMarket/)
+});
+t("BE20 目标利润上下界及非法类型",()=>{
+  for(const targetProfitCny of [-1,1e12+1,"10",NaN,Infinity,false,null,undefined])
+    v42Reject(c.analyzeBreakEven(salesFixture(),{targetProfitCny}),/targetProfitCny/);
+  assert.strictEqual(breakRow({targetProfitCny:1e12}).targetUnits,25000000000)
+});
+t("BE21 促销折扣范围及非法类型",()=>{
+  for(const promoDiscountPct of [-1,50.1,"5",NaN,Infinity,true,null,undefined])
+    v42Reject(c.analyzeBreakEven(salesFixture(),{promoDiscountPct}),/promoDiscountPct/)
+});
+t("BE22 无效选项与额外字段拒绝",()=>{
+  for(const o of [null,undefined,"",[],1,true,new Date(0)])v42Reject(c.analyzeBreakEven(salesFixture(),o),/对象/);
+  v42Reject(c.analyzeBreakEven(salesFixture(),{unknown:1}),/不支持/)
+});
+t("BE23 仅用自有成本和目标不取原型值",()=>{
+  const o=Object.create({targetProfitCny:100});o.fixedCostByMarket=Object.create({t:90,u:-2});
+  const x=breakRow(o);assert.deepStrictEqual([x.fixedCostCny,x.targetProfitCny,x.targetUnits],[0,0,0])
+});
+t("BE24 冻结成本映射深比较及确定性",()=>v42Stable(c.analyzeBreakEven,salesFixture(),{fixedCostByMarket:{t:80.01},promoDiscountPct:5.5,targetProfitCny:22}));
+t("BE25 保本 CSV 公式防护与列数",()=>{
+  const r=c.analyzeBreakEven(salesFixture({name:"=2+2"}),{}),csv=c.breakEvenCsv(r);
+  assert.strictEqual(csv,r.csv);assert.match(csv,/"'=2\+2"/);assert.strictEqual(csv.split("\r\n")[0].split(",").length,18)
+});
+t("BE26 保本 Markdown 含缺项转义与列数",()=>{
+  const s=salesFixture({name:"x|[<]\ny"});s.sources.demo.products.push({...s.sources.demo.products[0],id:"B",name:"<缺失>\n|[",price:null});
+  const r=c.analyzeBreakEven(s);assert.strictEqual(c.breakEvenMarkdown(r),r.markdown);v42Markdown(r.markdown,18,3);
+  assert.match(r.markdown,/&lt;缺失&gt; \\\|\\\[/)
+});
+
+t("V43-UI01 导航大屏与滚动明细",()=>{
+  const {element:el}=reviewPage(salesFixture());
+  for(const id of ["priceOpt","breakEven"]){
+    assert(el("#nav").innerHTML.includes('data-view="'+id+'"'));assert(el("#view-overview").innerHTML.includes('data-go="'+id+'"'));
+    assert.match(el("#"+id+"Table").innerHTML,/<div class="tablewrap">/);assert.strictEqual(el("#"+id+"Source").textContent,"演示数据");
+    assert.strictEqual(el("#"+id+"Cards").innerHTML.match(/class="card metric"/g).length,4)
+  }
+});
+t("V43-UI02 市场名商品名及摘要转义",()=>{
+  const name='<img src=x> "引号" &',{element:el}=reviewPage(salesFixture({name},{name}));
+  for(const id of ["priceOptTable","breakEvenTable","priceOptMarketId","breakEvenCosts"]){
+    const text=el("#"+id).innerHTML;assert.match(text,/&lt;img src=x&gt; &quot;引号&quot; &amp;/);assert.doesNotMatch(text,/<img/)
+  }
+});
+t("V43-UI03 运行定价与方向高亮",()=>{
+  const {element:el}=reviewPage(salesFixture()),field=el("#priceOptElasticity"),table=el("#priceOptTable");
+  assert.match(table.innerHTML,/class="raise"><td>涨价/);
+  el("#priceOptPriceStepPct").value="5";field.value="3";el("#priceOptRun").onclick();
+  assert.match(table.innerHTML,/class="lower"><td>降价.*100 → 85/);assert.match(el("#priceOptCards").innerHTML,/315\.08/);
+  field.value="0";field.oninput();assert.match(table.innerHTML,/class="keep"><td>维持.*100 → 100/)
+});
+t("V43-UI04 市场筛选与无商品市场",()=>{
+  const {element:el}=reviewPage(),market=el("#priceOptMarketId");
+  market.value="us";market.onchange();assert.match(el("#priceOptTable").innerHTML,/SKU-DEMO-001/);assert.doesNotMatch(el("#priceOptTable").innerHTML,/SKU-DEMO-002/);
+  market.value="jp";market.onchange();v42Empty(el,"priceOpt");assert.match(el("#priceOptTable").innerHTML,/暂无/);
+  assert.strictEqual(el("#breakEvenCsv").disabled,false)
+});
+t("V43-UI05 动态市场成本留空归零",()=>{
+  const {element:el}=reviewPage(),cost=el("#breakEvenCost0");
+  assert.strictEqual(el("#breakEvenCosts").innerHTML.match(/type="number"/g).length,8);
+  cost.value="1200";el("#breakEvenTargetProfitCny").value="1000";el("#breakEvenRun").onclick();
+  assert.match(el("#breakEvenTable").innerHTML,/us 3 件/);assert.match(el("#breakEvenCsvText").value,/501\.42,1200,1000,3,5,1920\.86,3201\.44/);
+  cost.value="";cost.oninput();assert.match(el("#breakEvenTable").innerHTML,/us 0 件/)
+});
+t("V43-UI06 未盈利高亮与缺成本说明",()=>{
+  const {element:el}=reviewPage(salesFixture({purchasePrice:100}));
+  assert.match(el("#breakEvenTable").innerHTML,/class="unprofitable"><td>未盈利/);
+  const {element:missing}=reviewPage(salesFixture({purchasePrice:null}));
+  for(const id of ["priceOpt","breakEven"])assert.match(missing("#"+id+"Table").innerHTML,/class="unavailable".*缺采购价/);
+  v42Empty(missing,"breakEven")
+});
+t("V43-UI07 定价错误清除报告且可恢复",()=>{
+  const {element:el,downloads}=reviewPage(salesFixture()),field=el("#priceOptBaseDailyUnits");
+  field.value="0";field.oninput();v42Empty(el,"priceOpt");
+  assert.match(el("#priceOptNotice").textContent,/baseDailyUnits/);assert.strictEqual(el("#priceOptCards").innerHTML,"");
+  assert.doesNotMatch(el("#priceOptTable").innerHTML,/普通商品/);assert.strictEqual(downloads.length,0);
+  field.value="125";field.oninput();assert.match(el("#priceOptCsvText").value,/5000,125,/)
+});
+t("V43-UI08 保本成本与折扣错误清除报告",()=>{
+  const {element:el}=reviewPage(salesFixture()),cost=el("#breakEvenCost0"),discount=el("#breakEvenPromoDiscountPct");
+  cost.value="-1";cost.oninput();v42Empty(el,"breakEven");assert.match(el("#breakEvenNotice").textContent,/fixedCostByMarket/);
+  cost.value="";cost.validity={badInput:true};cost.oninput();v42Empty(el,"breakEven");assert.match(el("#breakEvenTable").innerHTML,/fixedCostByMarket/);
+  cost.validity.badInput=false;discount.value="51";discount.oninput();v42Empty(el,"breakEven");assert.match(el("#breakEvenNotice").textContent,/promoDiscountPct/);
+  assert.strictEqual(el("#breakEvenCards").innerHTML,"");discount.value="5";discount.oninput();assert.strictEqual(el("#breakEvenCsv").disabled,false)
+});
+t("V43-UI09 两种复制和下载等于预览且不写存储",()=>{
+  const copied=[],{element:el,storage,downloads}=reviewPage(salesFixture(),undefined,undefined,{navigator:{clipboard:{writeText(t){copied.push(t)}}}});
+  const writes=storage.writes.length;
+  for(const id of ["priceOpt","breakEven"]){
+    el("#"+id+"Run").onclick();el("#"+id+"CsvCopy").onclick();el("#"+id+"MarkdownCopy").onclick();el("#"+id+"Csv").onclick();
+    const csv=el("#"+id+"CsvText").value,md=el("#"+id+"Markdown").value;
+    assert.match(csv,/普通商品/);assert.match(md,/普通商品/);assert.deepStrictEqual(copied.splice(0),[csv,md]);
+    assert.deepStrictEqual(downloads.pop(),{name:"crossborder-"+id+".csv",text:csv})
+  }
+  assert.strictEqual(storage.writes.length,writes)
+});
+t("V43-UI10 来源切换清成本选择和旧报告",()=>{
+  const {element:el,downloads}=reviewPage(salesFixture());
+  el("#breakEvenCost0").value="999";el("#breakEvenCost0").oninput();el("#priceOptMarketId").value="t";el("#priceOptMarketId").onchange();
+  el("#sourceSelect").value="imported";el("#sourceSelect").onchange();
+  for(const id of ["priceOpt","breakEven"]){
+    v42Empty(el,id);assert.strictEqual(el("#"+id+"Source").textContent,"已导入");assert.strictEqual(el("#"+id+"Cards").innerHTML,"");
+    assert.match(el("#"+id+"Table").innerHTML,/暂无/);assert.doesNotMatch(el("#"+id+"Table").innerHTML,/普通商品/)
+  }
+  el("#sourceSelect").value="demo";el("#sourceSelect").onchange();
+  assert.deepStrictEqual([el("#breakEvenCost0").value,el("#priceOptMarketId").value,downloads.length],["","",0])
+});
+t("V43-UI11 删除最后商品清空两面板",()=>{
+  const {element:el,downloads}=reviewPage(salesFixture(),undefined,undefined,{confirm:()=>true});
+  el("#productBody").onclick({target:{closest:()=>({dataset:{action:"delete-product",id:"A"}})}});
+  for(const id of ["priceOpt","breakEven"]){v42Empty(el,id);assert.match(el("#"+id+"Notice").textContent,/暂无商品/)}
+  assert.strictEqual(downloads.length,0)
+});
+t("V43-UI12 定价来源往返忽略迟到成功",()=>assert.deepStrictEqual(v41LateProbe("priceOpt","success"),{selects:0,open:false,toast:"current hint",full:true}));
+t("V43-UI13 保本来源往返忽略迟到失败",()=>assert.deepStrictEqual(v41LateProbe("breakEven","source"),{selects:0,open:false,toast:"current hint",full:true}));
+t("V43-UI14 定价跨格式仅最新复制回退",()=>assert.deepStrictEqual(v41LateProbe("priceOpt","cross-format"),{stale:0,selects:1,open:true,full:true}));
+t("V43-UI15 保本跨格式仅最新复制回退",()=>assert.deepStrictEqual(v41LateProbe("breakEven","cross-format"),{stale:0,selects:1,open:true,full:true}));
+function salesInputLateProbe(id,field){
+  const run=async function(s,id,field){
+    let fail,selected=0;
+    const {element:el}=reviewPage(s,undefined,undefined,{navigator:{clipboard:{writeText(){return new Promise((_,reject)=>fail=reject)}}}});
+    const input=el("#"+field),area=el("#"+id+"Markdown"),preview=el("#"+id+"MarkdownPreview"),old=input.value,before=area.value;
+    area.focus=()=>{};area.select=()=>selected++;preview.open=false;
+    const pending=el("#"+id+"MarkdownCopy").onclick();
+    input.value="8";input.oninput();const changed=area.value!==before;input.value=old;input.oninput();
+    el("#toast").textContent="已更新";fail(new Error("复制失败"));await pending;
+    return [changed,area.value===before,selected,preview.open,el("#toast").textContent]
+  };
+  const boot='const fs=require("fs"),vm=require("vm"),assert=require("assert"),html=fs.readFileSync("dist/index.html","utf8"),script=html.split("<script>")[1].split("</script>")[0],key='+JSON.stringify(key)+';';
+  const code=[boot,storageFor.toString(),reviewPage.toString(),
+    '('+run.toString()+')(...'+JSON.stringify([salesFixture(),id,field])+').then(x=>console.log(JSON.stringify(x)))'].join("\n");
+  return JSON.parse(require("child_process").execFileSync(process.execPath,["-"],{encoding:"utf8",input:code,timeout:15000}))
+}
+t("V43-UI16 弹性改回忽略迟到回退",()=>assert.deepStrictEqual(salesInputLateProbe("priceOpt","priceOptElasticity"),[true,true,0,false,"已更新"]));
+t("V43-UI17 成本改回忽略迟到回退",()=>assert.deepStrictEqual(salesInputLateProbe("breakEven","breakEvenCost0"),[true,true,0,false,"已更新"]));
 console.log("TOTAL PASS "+pass);if(process.exitCode)process.exit(process.exitCode);

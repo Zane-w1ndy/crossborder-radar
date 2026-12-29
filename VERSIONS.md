@@ -1,5 +1,12 @@
 # 版本记录
 
+## v4.3 定价优化与保本销量（2026-12-29，本地工作区）
+
+- 新增 `optimizePrice(state, options)`：按 `priceStepPct` 生成涨跌候选价（分位四舍五入、同分去重保留最接近 0 档），复用 `profitBasis`/`calculateProfit` 既有精确口径校验候选价，按需求弹性 `units = baseDailyUnits × (p/p0)^(−elasticity)` 计算日净利（整日结算取分），最大日净利并列时取更接近原价、再取更低价；输出最优价、最优档位、提升额与提升率、方向与排序，缺成本/缺售价/缺汇率/越界商品进入 unavailable 且无 NaN。
+- 新增 `analyzeBreakEven(state, options)`：按市场固定成本、目标利润与促销折扣计算保本销量与目标销量（向上取整），基线单件亏损行单列 unprofitable 并保留促销独立状态，促销价与 `simulatePromotion` 同口径复用 `calculateProfit` 校验。
+- 两个接口均导出 `priceOptCsv/priceOptMarkdown`、`breakEvenCsv/breakEvenMarkdown`（CSV 过 `csvSafeCell`，Markdown 转义），侧栏与大屏新增「定价优化」「保本销量」面板，含动态市场固定成本输入、汇总卡片、高亮明细、空态/错误态、CSV 复制/下载、Markdown 复制、来源切换清空与迟到响应保护。
+- `node tests/run.js` 实测 `TOTAL PASS 593`，失败 0。原 520 项保持不变，新增 73 项（PO01~PO30、BE01~BE26、V43-UI01~V43-UI17）。本轮只修改本地工作区，未提交、推送或部署。
+
 ## v4.2 多因素压力测试与滞销清仓计划（2026-12-29，本地工作区）
 
 - 新增 `runStressTest`，按市场原报价方向模拟四类相对冲击，输出人民币净利、净利率变化、风险标记及跳过原因。对佣金率 100% 的上限先做有理数比较。

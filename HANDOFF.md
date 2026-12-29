@@ -1,5 +1,31 @@
 # HANDOFF
 
+## v4.3 定价优化与保本销量 · 2026-12-29
+
+### 当前进度
+
+已完成 `optimizePrice` 与 `analyzeBreakEven` 两项能力及配套面板/导出，`node tests/run.js` 实测 `TOTAL PASS 593`（原 520+新增 73），失败 0。首轮会话在最终回复前遇网关 429 中断，文档章节由监督方按实际实现补齐，代码与测试未改动。
+
+### 已改文件清单
+
+- `dist/index.html`：新增 2940 行起 `optimizePrice`、2979 行起 `analyzeBreakEven`、`priceOptCsv/priceOptMarkdown/breakEvenCsv/breakEvenMarkdown` 及「定价优化」「保本销量」两个面板；挂载 `window.__ecCore`。
+- `tests/run.js`：追加 PO01~PO30、BE01~BE26、V43-UI01~V43-UI17 共 73 项，未删改旧断言。
+- `README.md`、`VERSIONS.md`、`THIRD_PARTY_NOTICES.md`、`HANDOFF.md`：同步 v4.3 说明。
+
+### 验证结果与真实输出
+
+- `node tests/run.js` → `TOTAL PASS 593`，失败 0。
+- `git diff --check` 无输出；新增行禁用字面量扫描 0 命中；测试无删除行。
+
+### 下一步清单
+
+- 待 Plus r11 复审（当前 HEAD 6cc0d4f 之后的 v4.3 提交）后按 P0/P1 修复。
+
+### 关键约束
+
+- 纯前端单文件离线、不引入依赖；不改既有利润口径；不删改旧断言。
+
+
 ## v4.2 第二轮验收 · 2026-12-29
 
 ### 当前进度

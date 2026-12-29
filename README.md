@@ -1,6 +1,13 @@
-# 跨境雷达 · CommerceOS v4.2
+# 跨境雷达 · CommerceOS v4.3
 
 离线单文件跨境电商决策工作台。`dist/index.html` 内联 CSS/JS，可直接双击打开，无外部依赖。数据保存在 localStorage，页面显示当前数据来源和更新时间。浏览器禁止访问存储时会提示内存模式，关闭页面前请导出 JSON。
+
+## v4.3 定价优化与保本销量
+
+侧栏与大屏新增两张面板，均按当前来源重算，提供 CSV 下载/复制与 Markdown 复制，输入或来源变化使旧复制请求失效，空态、错误态与迟到响应保护与 v4.2 一致。
+
+- `optimizePrice(state, options)`：候选价按步长生成并取分去重，需求弹性模型 `units = baseDailyUnits × (p/p0)^(−elasticity)`，复用 `profitBasis` 精确口径计算日净利；最大日净利并列取更接近原价、再取更低价。返回 `rows`（含最优价、档位、提升额/提升率、方向、状态）、`summary`、`csv`、`markdown`。
+- `analyzeBreakEven(state, options)`：按 `fixedCostByMarket`、`targetProfitCny`、`promoDiscountPct` 计算保本与目标销量（向上取整）及对应收入；基线亏损单列 `unprofitable`，促销状态独立判定。返回 `rows`、`summary`、`csv`、`markdown`。
 
 ## v4.2 压力测试与清仓计划
 
